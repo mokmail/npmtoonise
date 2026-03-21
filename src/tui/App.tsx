@@ -138,46 +138,19 @@ export const App = () => {
   }, []);
 
   const generatePlan = useCallback(async (userPrompt: string): Promise<PlanStep[]> => {
-    const isArchitectureRequest = /architect|design|plan|structure|diagram|framework|organization|components|modules/i.test(userPrompt);
-    
-    let planPromptContent: string;
-    if (isArchitectureRequest) {
-      const archPrompt = [
-        'Analyze this request and create a step-by-step execution plan for code architecture.',
-        '',
-        'Request: "' + userPrompt + '"',
-        '',
-        'Create:',
-        '1. A numbered list of implementation steps (max 10 steps)',
-        '2. A Mermaid flowchart diagram showing the architecture',
-        '',
-        'Steps format:',
-        '1. [action description]',
-        '2. [action description]',
-        '...',
-        '',
-        'Mermaid format (use a separate code block with ```mermaid):',
-        '```mermaid',
-        'flowchart TD',
-        '    %% architecture components',
-        '```'
-      ].join('\n');
-      planPromptContent = archPrompt;
-    } else {
-      planPromptContent = [
-        'Analyze this request and create a step-by-step execution plan.',
-        'Break it down into concrete actions.',
-        '',
-        'Request: "' + userPrompt + '"',
-        '',
-        'Respond with ONLY a numbered list of steps, one per line.',
-        'Each step should be a concise action description (max 60 characters).',
-        'Format:',
-        '1. [action description]',
-        '2. [action description]',
-        '...'
-      ].join('\n');
-    }
+    const planPromptContent = [
+      'Analyze this request and create a step-by-step execution plan.',
+      'Break it down into concrete actions.',
+      '',
+      'Request: "' + userPrompt + '"',
+      '',
+      'Respond with ONLY a numbered list of steps, one per line.',
+      'Each step should be a concise action description (max 60 characters).',
+      'Format:',
+      '1. [action description]',
+      '2. [action description]',
+      '...'
+    ].join('\n');
 
     const planPrompt: Message = {
       role: 'user',
@@ -201,41 +174,6 @@ export const App = () => {
             description: match[1].trim().slice(0, 60),
             status: 'pending',
           });
-        }
-      }
-
-      // Check if we need to create a mermaid diagram
-      if (isArchitectureRequest) {
-        const mermaidMatch = planText.match(/```mermaid([\s\S]*?)```/);
-        if (mermaidMatch && mermaidMatch[1]) {
-          const mermaidContent = mermaidMatch[1].trim();
-          const timestamp = baseId;
-          const filename = "architecture-" + timestamp + ".mmd";
-          
-          const fileContent = "%% Architecture Plan - " + new Date().toISOString().split('T')[0] + "\n%% Request: " + userPrompt.slice(0, 100) + "\n\n" + mermaidContent;
-
-          steps.unshift({
-            id: timestamp,
-            description: "Create architecture diagram",
-            status: "pending",
-          });
-
-          // Write the file immediately
-          try {
-            const fs = require('fs');
-            const dir = './diagrams';
-            if (!fs.existsSync(dir)) {
-              fs.mkdirSync(dir, { recursive: true });
-            }
-            fs.writeFileSync(dir + "/" + filename, fileContent, 'utf-8');
-            const firstStep = steps[0];
-            if (firstStep) {
-              firstStep.status = "done";
-            }
-            addInsight('success', "Created " + dir + "/" + filename);
-          } catch (writeErr) {
-            console.error('Failed to write mermaid file:', writeErr);
-          }
         }
       }
       
