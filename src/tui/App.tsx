@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
-import { Box, Text, useApp, useInput } from 'ink';
+import { Box, Text, useApp, useInput, useStdout } from 'ink';
 import TextInput from 'ink-text-input';
 import Spinner from 'ink-spinner';
 import { OllamaService } from '../services/OllamaService.js';
@@ -29,6 +29,12 @@ interface Step {
   result?: string;
 }
 
+interface PlanStep {
+  id: number;
+  description: string;
+  status: 'pending' | 'running' | 'done' | 'error';
+}
+
 interface Insight {
   type: 'info' | 'warning' | 'success' | 'error';
   message: string;
@@ -49,8 +55,21 @@ interface TaskStats {
 
 const CONTEXT_WINDOW = 128000;
 
+const COMMANDS = [
+  { name: '/agent', desc: ' [name] - Switch agent', extra: (agents: string[]) => agents.join(', ') },
+  { name: '/abort', desc: ' - Stop current AI process' },
+  { name: '/clear', desc: ' - Clear chat history' },
+  { name: '/compact', desc: ' - Summarize & save tokens' },
+  { name: '/new', desc: ' - Start new session' },
+  { name: '/model', desc: ' [name] - Switch model (/model list to show)' },
+  { name: '/host', desc: ' [url] - Change Ollama host' },
+  { name: '/exit', desc: ' - Exit application' },
+];
+
 export const App = () => {
   const { exit } = useApp();
+  const { stdout } = useStdout();
+  const terminalHeight = stdout?.rows || 24;
   const config = useMemo(() => new ConfigService(), []);
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<Message[]>([]);
@@ -79,6 +98,14 @@ export const App = () => {
   const [currentContent, setCurrentContent] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [showCommandList, setShowCommandList] = useState(false);
+  const [selectedCommandIndex, setSelectedCommandIndex] = useState(0);
+  const [planSteps, setPlanSteps] = useState<PlanStep[]>([]);
+  const [isPlanning, setIsPlanning] = useState(false);
+  const [showFileSuggestions, setShowFileSuggestions] = useState(false);
+  const [fileSuggestions, setFileSuggestions] = useState<string[]>([]);
+  const [selectedFileIndex, setSelectedFileIndex] = useState(0);
+  const [scrollOffset, setScrollOffset] = useState(0);
+  const abortRequested = React.useRef(false);
   const toolExecutor = useMemo(() => new ToolExecutor(), []);
 
   const ollama = useMemo(() => new OllamaService(config.host), [config.host]);
@@ -105,6 +132,124 @@ export const App = () => {
       ...prev,
       steps: prev.steps.map(s => s.id === id ? { ...s, status, result: result || '' } : s),
     }));
+  }, []);
+
+  const generatePlan = useCallback(async (userPrompt: string): Promise<PlanStep[]> => {
+    const isArchitectureRequest = /architect|design|plan|structure|diagram|framework|organization|components|modules/i.test(userPrompt);
+    
+    let planPromptContent: string;
+    if (isArchitectureRequest) {
+      const archPrompt = [
+        'Analyze this request and create a step-by-step execution plan for code architecture.',
+        '',
+        'Request: "' + userPrompt + '"',
+        '',
+        'Create:',
+        '1. A numbered list of implementation steps (max 10 steps)',
+        '2. A Mermaid flowchart diagram showing the architecture',
+        '',
+        'Steps format:',
+        '1. [action description]',
+        '2. [action description]',
+        '...',
+        '',
+        'Mermaid format (use a separate code block with ```mermaid):',
+        '```mermaid',
+        'flowchart TD',
+        '    %% architecture components',
+        '```'
+      ].join('\n');
+      planPromptContent = archPrompt;
+    } else {
+      planPromptContent = [
+        'Analyze this request and create a step-by-step execution plan.',
+        'Break it down into concrete actions.',
+        '',
+        'Request: "' + userPrompt + '"',
+        '',
+        'Respond with ONLY a numbered list of steps, one per line.',
+        'Each step should be a concise action description (max 60 characters).',
+        'Format:',
+        '1. [action description]',
+        '2. [action description]',
+        '...'
+      ].join('\n');
+    }
+
+    const planPrompt: Message = {
+      role: 'user',
+      content: planPromptContent,
+    };
+
+    try {
+      const response = await ollama.chat(model, [planPrompt], TOOLS, 1);
+      const planText = (response as any).message?.content || '';
+      
+      const steps: PlanStep[] = [];
+      const lines = planText.split('\n').filter((l: string) => /^\d+\./.test(l.trim()));
+      
+      for (const line of lines) {
+        const match = line.match(/^\d+\.\s*(.+)/);
+        if (match && match[1]) {
+          steps.push({
+            id: Date.now() + steps.length,
+            description: match[1].trim().slice(0, 60),
+            status: 'pending',
+          });
+        }
+      }
+
+      // Check if we need to create a mermaid diagram
+      if (isArchitectureRequest) {
+        const mermaidMatch = planText.match(/```mermaid([\s\S]*?)```/);
+        if (mermaidMatch && mermaidMatch[1]) {
+          const mermaidContent = mermaidMatch[1].trim();
+          const timestamp = Date.now();
+          const filename = "architecture-" + timestamp + ".mmd";
+          
+          const fileContent = "%% Architecture Plan - " + new Date().toISOString().split('T')[0] + "\n%% Request: " + userPrompt.slice(0, 100) + "\n\n" + mermaidContent;
+
+          steps.unshift({
+            id: timestamp,
+            description: "Create architecture diagram",
+            status: "pending",
+          });
+
+          // Write the file immediately
+          try {
+            const fs = require('fs');
+            const dir = './diagrams';
+            if (!fs.existsSync(dir)) {
+              fs.mkdirSync(dir, { recursive: true });
+            }
+            fs.writeFileSync(dir + "/" + filename, fileContent, 'utf-8');
+            const firstStep = steps[0];
+            if (firstStep) {
+              firstStep.status = "done";
+            }
+            addInsight('success', "Created " + dir + "/" + filename);
+          } catch (writeErr) {
+            console.error('Failed to write mermaid file:', writeErr);
+          }
+        }
+      }
+      
+      return steps.slice(0, 10);
+    } catch (error) {
+      return [{
+        id: Date.now(),
+        description: 'Process request',
+        status: 'pending',
+      }];
+    }
+  }, [ollama, model, addInsight]);
+
+  const updatePlanStep = useCallback((index: number, status: PlanStep['status']) => {
+    setPlanSteps(prev => prev.map((s, i) => i === index ? { ...s, status } : s));
+  }, []);
+
+  const clearPlan = useCallback(() => {
+    setPlanSteps([]);
   }, []);
 
   useEffect(() => {
@@ -143,6 +288,25 @@ export const App = () => {
     });
   }, [model, ollama]);
 
+  // Handle command navigation
+  useInput((inputStr, key) => {
+    if (!showCommandList) return;
+
+    if (key.upArrow) {
+      setSelectedCommandIndex(prev => (prev > 0 ? prev - 1 : COMMANDS.length - 1));
+    } else if (key.downArrow) {
+      setSelectedCommandIndex(prev => (prev < COMMANDS.length - 1 ? prev + 1 : 0));
+    } else if (key.return) {
+      const selected = COMMANDS[selectedCommandIndex];
+      if (selected) {
+        setInput(selected.name + ' ');
+      }
+      setShowCommandList(false);
+    } else if (key.escape) {
+      setShowCommandList(false);
+    }
+  });
+
   // Handle model selector navigation
   useInput((input, key) => {
     if (!showModelSelector) return;
@@ -164,9 +328,44 @@ export const App = () => {
     }
   });
 
+  // Handle @ key to trigger file suggestions
+  useInput((char, key) => {
+    if (showModelSelector) return;
+
+    // Only handle @ when not in file suggestions mode
+    if (char === '@' && !showFileSuggestions && !showCommandList) {
+      setInput(prev => prev + '@');
+      getFiles().then(files => {
+        setFileSuggestions(files);
+        setShowFileSuggestions(true);
+        setSelectedFileIndex(0);
+      });
+    }
+  });
+
+  // Handle file suggestion navigation
+  useInput((input, key) => {
+    if (!showFileSuggestions) return;
+
+    if (key.upArrow) {
+      setSelectedFileIndex(prev => prev > 0 ? prev - 1 : fileSuggestions.length - 1);
+    } else if (key.downArrow) {
+      setSelectedFileIndex(prev => prev < fileSuggestions.length - 1 ? prev + 1 : 0);
+    } else if (key.return) {
+      if (fileSuggestions[selectedFileIndex]) {
+        const atIndex = input.lastIndexOf('@');
+        const newInput = input.slice(0, atIndex) + fileSuggestions[selectedFileIndex] + ' ';
+        setInput(newInput);
+      }
+      setShowFileSuggestions(false);
+    } else if (key.escape) {
+      setShowFileSuggestions(false);
+    }
+  });
+
   // Handle command history navigation with up/down arrows
   useInput((input, key) => {
-    if (showModelSelector) return;
+    if (showModelSelector || showFileSuggestions || showCommandList) return;
 
     if (key.upArrow) {
       if (commandHistory.length === 0) return;
@@ -182,6 +381,10 @@ export const App = () => {
       const newIndex = historyIndex - 1;
       setHistoryIndex(newIndex);
       setInput(commandHistory[commandHistory.length - 1 - newIndex] || '');
+    } else if (key.pageUp) {
+      setScrollOffset(prev => Math.min(prev + 1, Math.max(0, messages.length - 3)));
+    } else if (key.pageDown) {
+      setScrollOffset(prev => Math.max(prev - 1, 0));
     } else if (key.escape) {
       setShowCommandList(false);
     }
@@ -198,6 +401,15 @@ export const App = () => {
       return `CURRENT DIRECTORY:\n${ls}\n\nPROJECT FILES:\n${tree}`;
     } catch {
       return 'Unable to read directory context';
+    }
+  };
+
+  const getFiles = async (): Promise<string[]> => {
+    try {
+      const { stdout } = await execPromise('find . -type f -not -path "*/node_modules/*" -not -path "*/.git/*" -not -path "*/dist/*" -not -path "./.*" | head -50');
+      return stdout.split('\n').filter(f => f.length > 0).map(f => f.replace(/^\.\//, ''));
+    } catch {
+      return [];
     }
   };
 
@@ -221,11 +433,11 @@ export const App = () => {
     try {
       const result = await toolExecutor.execute(toolName, args);
       if (result.success) {
-        if (toolName === 'write' && args.filePath) {
+        if ((toolName === 'write' || toolName === 'edit' || toolName === 'patch') && args.filePath) {
           const sizeMatch = result.result?.match(/\((\d+)\s*bytes\)/);
           const size = sizeMatch && sizeMatch[1] ? parseInt(sizeMatch[1]) : 0;
           trackModifiedFile(args.filePath, size);
-          addInsight('success', `Wrote ${args.filePath}`);
+          addInsight('success', `${toolName === 'write' ? 'Wrote' : toolName === 'edit' ? 'Edited' : 'Patched'} ${args.filePath}`);
         }
         if (toolName === 'bash' && result.result) {
           addInsight('info', `Bash: ${result.result.slice(0, 50)}...`);
@@ -246,6 +458,12 @@ export const App = () => {
     setHistoryIndex(-1);
 
     if (value.startsWith('/')) {
+      if (value === '/abort' && stats.isThinking) {
+        abortRequested.current = true;
+        addInsight('warning', 'Aborting process...');
+        setInput('');
+        return;
+      }
       handleCommand(value);
       setInput('');
       setShowCommandList(false);
@@ -264,14 +482,24 @@ export const App = () => {
     const currentMessages = [...messages, userMsg];
     setMessages(currentMessages);
     setInput('');
+    setScrollOffset(0);
     setStats(prev => ({ ...prev, isThinking: true }));
+    abortRequested.current = false;
     setCurrentThinking('');
     setCurrentContent('');
     setIsStreaming(true);
+    clearPlan();
 
     const stepId = addStep(`Processing: ${value.slice(0, 40)}...`);
 
     try {
+      // Generate plan first
+      setIsPlanning(true);
+      const plan = await generatePlan(value);
+      if (abortRequested.current) throw new Error('Aborted by user');
+      setPlanSteps(plan);
+      setIsPlanning(false);
+
       const dirContext = await getDirContext();
       
       const systemMessage: Message = { 
@@ -279,15 +507,17 @@ export const App = () => {
         content: `${agent.systemPrompt}\n\n${dirContext}` 
       };
 
-      const chatMessages: Message[] = [...currentMessages];
+      const chatMessages: Message[] = [systemMessage, ...currentMessages];
       let fullResponse = '';
       let toolsUsedTotal = 0;
       let promptTokensTotal = 0;
       let evalTokensTotal = 0;
       let iteration = 0;
       const maxIterations = 20;
+      let planStepIndex = 0;
 
       while (iteration < maxIterations) {
+        if (abortRequested.current) break;
         iteration++;
         setCurrentThinking('');
         setCurrentContent('');
@@ -300,6 +530,7 @@ export const App = () => {
 
         // Stream the response
         for await (const chunk of ollama.streamChat(model, chatMessages, TOOLS)) {
+          if (abortRequested.current) break;
           if (chunk.content) {
             responseText += chunk.content;
             setCurrentContent(responseText);
@@ -315,19 +546,22 @@ export const App = () => {
           if (chunk.done) {
             iterationPromptTokens = chunk.promptTokens || 0;
             iterationEvalTokens = chunk.evalTokens || 0;
-            promptTokensTotal += iterationPromptTokens;
+            
+            // The prompt tokens for this iteration is the actual context size
+            promptTokensTotal = iterationPromptTokens; 
             evalTokensTotal += iterationEvalTokens;
 
             // Update context stats in real-time
-            const newMaxPrompt = Math.max(stats.maxPromptTokens, promptTokensTotal);
             setStats(prev => ({
               ...prev,
-              promptTokens: newMaxPrompt,
+              promptTokens: iterationPromptTokens,
               evalTokens: prev.evalTokens + iterationEvalTokens,
+              maxPromptTokens: Math.max(prev.maxPromptTokens, iterationPromptTokens),
             }));
           }
         }
 
+        if (abortRequested.current) break;
         fullResponse += responseText;
 
         // Use captured tool calls from the stream
@@ -350,9 +584,15 @@ export const App = () => {
 
         // Execute tool calls
         for (const toolCall of toolCalls) {
+          if (abortRequested.current) break;
           toolsUsedTotal++;
           const toolName = toolCall.function.name;
           const args = toolCall.function.arguments || {};
+
+          // Mark plan step as running
+          if (planStepIndex < planSteps.length) {
+            updatePlanStep(planStepIndex, 'running');
+          }
 
           setStats(prev => ({ ...prev, currentJob: `${toolName}()` }));
           setCurrentContent(prev => prev + `\n[Calling ${toolName}...]`);
@@ -365,17 +605,23 @@ export const App = () => {
           }
 
           if (toolResult.success) {
-            if (toolName === 'write' && args.filePath) {
+            if ((toolName === 'write' || toolName === 'edit' || toolName === 'patch') && args.filePath) {
               const sizeMatch = toolResult.result?.match(/\((\d+)\s*bytes\)/);
               const size = sizeMatch && sizeMatch[1] ? parseInt(sizeMatch[1]) : 0;
               trackModifiedFile(args.filePath, size);
-              addInsight('success', `Wrote ${args.filePath}`);
+              addInsight('success', `${toolName === 'write' ? 'Wrote' : toolName === 'edit' ? 'Edited' : 'Patched'} ${args.filePath}`);
             } else if (toolName === 'bash') {
               addInsight('info', `Bash completed`);
             }
           } else {
             addInsight('error', `${toolName}: ${toolResult.error}`);
           }
+
+          // Mark plan step as done
+          if (planStepIndex < planSteps.length) {
+            updatePlanStep(planStepIndex, toolResult.success ? 'done' : 'error');
+          }
+          planStepIndex++;
 
           setStats(prev => ({ ...prev, currentJob: null }));
           setCurrentContent(prev => prev.replace(`\n[Calling ${toolName}...]`, ''));
@@ -387,6 +633,16 @@ export const App = () => {
         }
       }
 
+      if (abortRequested.current) {
+        addInsight('warning', 'Process aborted by user');
+        setMessages(prev => [...prev, { role: 'system', content: 'Process aborted.' }]);
+      }
+
+      // Mark remaining plan steps as done if no more tool calls
+      for (let i = planStepIndex; i < planSteps.length; i++) {
+        updatePlanStep(i, 'done');
+      }
+
       setIsStreaming(false);
       setCurrentThinking('');
 
@@ -394,8 +650,7 @@ export const App = () => {
         setMessages(prev => [...prev, { role: 'assistant', content: fullResponse }]);
       }
 
-      const newMaxPrompt = Math.max(stats.maxPromptTokens, promptTokensTotal);
-      const totalContext = newMaxPrompt + evalTokensTotal;
+      const totalContext = Math.max(stats.maxPromptTokens, promptTokensTotal) + evalTokensTotal;
 
       if (totalContext > contextWindow * 0.8) {
         addInsight('warning', `High context: ${Math.round(totalContext / contextWindow * 100)}%`);
@@ -405,9 +660,10 @@ export const App = () => {
         ...prev,
         isThinking: false,
         toolsUsed: prev.toolsUsed + toolsUsedTotal,
-        promptTokens: newMaxPrompt,
-        evalTokens: prev.evalTokens + evalTokensTotal,
-        maxPromptTokens: newMaxPrompt,
+        // The last iterationPromptTokens (promptTokensTotal) represents the current context size
+        promptTokens: promptTokensTotal, 
+        evalTokens: prev.evalTokens, // already updated in the loop
+        maxPromptTokens: Math.max(prev.maxPromptTokens, promptTokensTotal),
       }));
 
       updateStep(stepId, toolsUsedTotal > 0 ? 'done' : 'done', `${toolsUsedTotal} tools used`);
@@ -421,6 +677,7 @@ export const App = () => {
       // Queue processing is handled by useEffect when isThinking becomes false
     } catch (error: any) {
       setIsStreaming(false);
+      setIsPlanning(false);
       setCurrentThinking('');
       setMessages(prev => [...prev, { role: 'assistant', content: `Error: ${error.message}` }]);
       setStats(prev => ({ ...prev, isThinking: false }));
@@ -469,6 +726,7 @@ export const App = () => {
         setIsProcessingQueue(false);
         setCommandHistory([]);
         setHistoryIndex(-1);
+        setPlanSteps([]);
         setStats({
           currentJob: null,
           isThinking: false,
@@ -488,6 +746,7 @@ export const App = () => {
         setIsProcessingQueue(false);
         setCommandHistory([]);
         setHistoryIndex(-1);
+        setPlanSteps([]);
         setStats({
           currentJob: null,
           isThinking: false,
@@ -556,8 +815,14 @@ export const App = () => {
 
   return (
     <Box flexDirection="row" padding={1} flexGrow={1}>
-      <Box flexDirection="column" width={45} marginRight={1} flexShrink={0}>
-        <Box borderStyle="single" borderColor="cyan" flexDirection="column" marginBottom={1} flexShrink={0}>
+      {/* Left Sidebar */}
+      <Box flexDirection="column" width={35} marginRight={1} flexShrink={0}>
+        <Box borderStyle="round" flexDirection="column" marginBottom={1} flexShrink={0}>
+          <Box flexDirection="row" justifyContent="center">
+            <Box width={6} height={1} backgroundColor="blue" />
+            <Box width={6} height={1} backgroundColor="white" />
+            <Box width={6} height={1} backgroundColor="cyan" />
+          </Box>
           <Box paddingX={1} paddingY={0} justifyContent="center">
             <Text color="cyan" bold>TOONISE</Text>
           </Box>
@@ -581,40 +846,29 @@ export const App = () => {
           </Box>
           <Box paddingX={1} paddingY={0}>
             <Text color="gray">Tools: </Text>
-            <Text color="green">{TOOLS.length}</Text>
-          </Box>
-          <Box paddingX={1} paddingY={0}>
-            <Text color="gray">Context: </Text>
-            <Text color="cyan">{(contextWindow / 1000).toFixed(0)}K</Text>
+            <Text color="cyan">{TOOLS.length}</Text>
           </Box>
         </Box>
 
-        <Box borderStyle="single" borderColor="yellow" flexDirection="column" marginBottom={1} flexShrink={0}>
-          <Box paddingX={1} paddingY={0} backgroundColor="yellow">
-            <Text color="black" bold>Running Steps</Text>
+        <Box borderStyle="single" borderColor="cyan" flexDirection="column" marginBottom={1} flexShrink={0}>
+          <Box paddingX={1} paddingY={0} backgroundColor="cyan">
+            <Text color="black" bold>Context</Text>
           </Box>
-          {stats.steps.length === 0 ? (
-            <Box paddingX={1} paddingY={0}>
-              <Text color="gray" italic>No steps yet</Text>
+          <Box paddingX={1} paddingY={0}>
+            <Text color="gray">Tokens: </Text>
+            <Text color="cyan">{totalTokens}</Text>
+            <Text color="gray"> / {(contextWindow / 1000).toFixed(0)}K</Text>
+          </Box>
+          <Box paddingX={1} paddingY={0}>
+            <Text color={tokenPercent > 80 ? 'red' : tokenPercent > 50 ? 'yellow' : 'cyan'} bold>
+              {tokenPercent}% used
+            </Text>
+          </Box>
+          <Box paddingX={1} paddingY={0}>
+            <Box width={18} height={1} borderStyle="round" borderColor="gray">
+              <Box width={Math.max(1, Math.round(tokenPercent / 5))} height={1} backgroundColor={tokenPercent > 80 ? 'red' : tokenPercent > 50 ? 'yellow' : 'cyan'} />
             </Box>
-          ) : (
-            stats.steps.slice(-6).reverse().map((step, i) => (
-              <Box key={step.id} paddingX={1} paddingY={0}>
-                <Text color="gray">  </Text>
-                {step.status === 'running' && <Spinner type="dots" />}
-                {step.status === 'done' && <Text color="green">✓</Text>}
-                {step.status === 'error' && <Text color="red">✗</Text>}
-                {step.status === 'pending' && <Text color="gray">○</Text>}
-                <Text color="white"> {step.description}</Text>
-              </Box>
-            ))
-          )}
-          {stats.currentJob && (
-            <Box paddingX={1} paddingY={0}>
-              <Spinner type="dots" />
-              <Text color="cyan"> {stats.currentJob}</Text>
-            </Box>
-          )}
+          </Box>
         </Box>
 
         <Box borderStyle="single" borderColor="magenta" flexDirection="column" marginBottom={1} flexShrink={0}>
@@ -631,56 +885,8 @@ export const App = () => {
                 {insight.type === 'success' && <Text color="green">● </Text>}
                 {insight.type === 'warning' && <Text color="yellow">● </Text>}
                 {insight.type === 'error' && <Text color="red">● </Text>}
-                {insight.type === 'info' && <Text color="cyan">● </Text>}
-                <Text color="white">{insight.message.slice(0, 35)}{insight.message.length > 35 ? '...' : ''}</Text>
-              </Box>
-            ))
-          )}
-        </Box>
-
-        <Box borderStyle="single" borderColor="green" flexDirection="column" marginBottom={1} flexShrink={0}>
-          <Box paddingX={1} paddingY={0} backgroundColor="green">
-            <Text color="black" bold>Context</Text>
-          </Box>
-          <Box paddingX={1} paddingY={0}>
-            <Text color="gray">Prompt: </Text>
-            <Text color="cyan">{stats.promptTokens}</Text>
-          </Box>
-          <Box paddingX={1} paddingY={0}>
-            <Text color="gray">Eval: </Text>
-            <Text color="cyan">{stats.evalTokens}</Text>
-          </Box>
-          <Box paddingX={1} paddingY={0}>
-            <Text color="gray">Total: </Text>
-            <Text color="white">{totalTokens}</Text>
-            <Text color="gray"> / {contextWindow.toLocaleString()}</Text>
-          </Box>
-          <Box paddingX={1} paddingY={0}>
-            <Text color={tokenPercent > 80 ? 'red' : tokenPercent > 50 ? 'yellow' : 'green'} bold>
-              {tokenPercent}% used
-            </Text>
-          </Box>
-          <Box paddingX={1} paddingY={0}>
-            <Box width={20} height={1} borderStyle="round" borderColor="gray">
-              <Box width={Math.max(1, Math.round(tokenPercent / 5))} height={1} backgroundColor={tokenPercent > 80 ? 'red' : tokenPercent > 50 ? 'yellow' : 'green'} />
-            </Box>
-          </Box>
-        </Box>
-
-        <Box borderStyle="single" borderColor="green" flexDirection="column" marginBottom={1} flexShrink={0}>
-          <Box paddingX={1} paddingY={0} backgroundColor="green">
-            <Text color="black" bold>Files ({stats.modifiedFiles.length})</Text>
-          </Box>
-          {stats.modifiedFiles.length === 0 ? (
-            <Box paddingX={1} paddingY={0}>
-              <Text color="gray" italic>No files modified</Text>
-            </Box>
-          ) : (
-            stats.modifiedFiles.slice(-4).reverse().map((file, i) => (
-              <Box key={i} paddingX={1} paddingY={0}>
-                <Text color="green">+ </Text>
-                <Text color="white">{file.path.split('/').pop()}</Text>
-                <Text color="gray"> ({formatBytes(file.size)})</Text>
+                {insight.type === 'info' && <Text color="blue">● </Text>}
+                <Text color="white">{insight.message.slice(0, 30)}{insight.message.length > 30 ? '...' : ''}</Text>
               </Box>
             ))
           )}
@@ -693,39 +899,40 @@ export const App = () => {
           <Box paddingX={1} paddingY={0}>
             <Text color="gray">Tools: </Text>
             <Text color="white">{stats.toolsUsed}</Text>
-          </Box>
-          <Box paddingX={1} paddingY={0}>
-            <Text color="gray">Messages: </Text>
-            <Text color="white">{messages.length}</Text>
-          </Box>
-          <Box paddingX={1} paddingY={0}>
-            <Text color="gray">Steps: </Text>
+            <Text color="gray"> | Steps: </Text>
             <Text color="white">{stats.steps.length}</Text>
           </Box>
-          {queuedMessages.length > 0 && (
-            <Box paddingX={1} paddingY={0}>
-              <Text color="yellow">Queue: </Text>
-              <Text color="yellow">{queuedMessages.length} pending</Text>
-            </Box>
-          )}
+          <Box paddingX={1} paddingY={0}>
+            <Text color="gray">Files: </Text>
+            <Text color="cyan">{stats.modifiedFiles.length}</Text>
+            <Text color="gray"> | Queue: </Text>
+            <Text color="cyan">{queuedMessages.length}</Text>
+          </Box>
         </Box>
       </Box>
 
-      <Box flexDirection="column" flexGrow={1} borderStyle="single" borderColor="cyan">
+      {/* Center Chat Area */}
+      <Box flexDirection="column" flexGrow={1} borderStyle="single" borderColor="blue">
         <Box justifyContent="space-between" marginBottom={1} flexShrink={0}>
-          <Text color="green" bold>Chat</Text>
-          <Text color={stats.isThinking ? 'yellow' : 'gray'}>
+          <Text color="cyan" bold>Chat</Text>
+          <Text color={stats.isThinking ? 'cyan' : 'gray'}>
             {stats.isThinking ? 'Processing...' : isProcessingQueue ? 'Queue...' : 'Ready'}
             {queuedMessages.length > 0 && !stats.isThinking ? ` (${queuedMessages.length} queued)` : ''}
           </Text>
         </Box>
 
         <Box flexDirection="column" marginBottom={1} flexGrow={1} overflow="hidden">
-          {messages.slice(-12).map((msg, index) => (
+          {scrollOffset > 0 && (
+            <Box paddingX={1} backgroundColor="blue" marginBottom={0.5}>
+              <Text color="white" bold>▲ {scrollOffset} messages below visible ▲</Text>
+            </Box>
+          )}
+
+          {messages.slice(0, messages.length - scrollOffset).slice(-(terminalHeight - 10)).map((msg, index) => (
             <Box key={index} marginBottom={0.5} flexShrink={0}>
               <Box flexDirection="column">
                 <Box flexDirection="row">
-                  <Text color={msg.role === 'user' ? 'blue' : msg.role === 'system' ? 'yellow' : msg.role === 'tool' ? 'magenta' : 'green'} bold>
+                  <Text color={msg.role === 'user' ? 'blue' : msg.role === 'system' ? 'gray' : msg.role === 'tool' ? 'green' : 'cyan'} bold>
                     {msg.role === 'user' ? '› ' : msg.role === 'system' ? 'ℹ ' : msg.role === 'tool' ? '🔧 ' : '🤖 '}
                   </Text>
                   <Text color={msg.role === 'system' ? 'gray' : 'white'}>
@@ -742,7 +949,6 @@ export const App = () => {
             </Box>
           ))}
 
-          {/* Streaming content display */}
           {isStreaming && currentContent && (
             <Box marginBottom={0.5} flexShrink={0}>
               <MultiLineText text={currentContent} color="white" />
@@ -750,14 +956,12 @@ export const App = () => {
             </Box>
           )}
 
-          {/* Streaming thoughts display */}
           {isStreaming && currentThinking && (
             <Box marginBottom={0.5} flexShrink={0} flexDirection="column" paddingLeft={2}>
               <Box flexDirection="row" alignItems="flex-start">
-                <Text color="gray" bold>? </Text>
-                <Text color="gray" italic>
-                  {currentThinking.slice(-300)}
-                  {currentThinking.length > 300 && '...'}
+                <Text color="blue" bold>? </Text>
+                <Text color="blue" italic>
+                  {currentThinking}
                 </Text>
               </Box>
             </Box>
@@ -771,93 +975,158 @@ export const App = () => {
               value={input}
               onChange={(val) => {
                 setInput(val);
-                setShowCommandList(val === '/');
+                if (val === '/') {
+                  setShowCommandList(true);
+                  setSelectedCommandIndex(0);
+                } else {
+                  setShowCommandList(false);
+                }
               }}
               onSubmit={(val) => {
                 setShowCommandList(false);
+                setShowFileSuggestions(false);
                 handleSubmit(val);
               }}
-              placeholder="Ask the agent..."
+              placeholder="Ask the agent... (@ for files)"
             />
           </Box>
         </Box>
 
         {showCommandList && (
-          <Box flexDirection="column" borderStyle="single" borderColor="gray" marginTop={1}>
-            <Box paddingX={1} paddingY={0} backgroundColor="gray">
-              <Text color="black" bold>Commands</Text>
+          <Box flexDirection="column" borderStyle="single" borderColor="cyan" marginTop={1}>
+            <Box paddingX={1} paddingY={0} backgroundColor="cyan">
+              <Text color="black" bold>Commands (↑↓ Enter)</Text>
             </Box>
-            <Box paddingX={1} paddingY={0}>
-              <Text color="cyan">/agent</Text>
-              <Text color="gray"> [name] - Switch agent </Text>
-              <Text color="white">{Object.keys(AGENTS).join(', ')}</Text>
-            </Box>
-            <Box paddingX={1} paddingY={0}>
-              <Text color="cyan">/clear</Text>
-              <Text color="gray"> - Clear chat history</Text>
-            </Box>
-            <Box paddingX={1} paddingY={0}>
-              <Text color="cyan">/compact</Text>
-              <Text color="gray"> - Summarize &amp; save tokens</Text>
-            </Box>
-            <Box paddingX={1} paddingY={0}>
-              <Text color="cyan">/new</Text>
-              <Text color="gray"> - Start new session</Text>
-            </Box>
-            <Box paddingX={1} paddingY={0}>
-              <Text color="cyan">/model</Text>
-              <Text color="gray"> [name] - Switch model (</Text>
-              <Text color="white">/model list</Text>
-              <Text color="gray"> to show)</Text>
-            </Box>
-            <Box paddingX={1} paddingY={0}>
-              <Text color="cyan">/host</Text>
-              <Text color="gray"> [url] - Change Ollama host</Text>
-            </Box>
-            <Box paddingX={1} paddingY={0}>
-              <Text color="cyan">/exit</Text>
-              <Text color="gray"> - Exit application</Text>
-            </Box>
-          </Box>
-        )}
-      </Box>
-
-      {showModelSelector && (
-        <Box flexDirection="column" width={55} borderStyle="single" borderColor="cyan" backgroundColor="black">
-          <Box paddingX={1} paddingY={0} backgroundColor="cyan">
-            <Text color="black" bold>Select Model (↑↓ Enter) </Text>
-            <Text color="gray">| Esc Cancel</Text>
-          </Box>
-          {availableModels.length === 0 ? (
-            <Box paddingX={1} paddingY={0}>
-              <Spinner type="dots" />
-              <Text color="gray"> Loading models...</Text>
-            </Box>
-          ) : (
-            availableModels.slice(0, 12).map((name, i) => (
+            {COMMANDS.map((cmd, i) => (
               <Box key={i} paddingX={1} paddingY={0}>
-                {i === modelSelectorIndex ? (
+                {i === selectedCommandIndex ? (
                   <>
                     <Text color="cyan" bold>❯ </Text>
-                    <Text color="white" bold>{name}</Text>
-                    {name === model && <Text color="gray"> (current)</Text>}
+                    <Text color="blue" bold>{cmd.name}</Text>
+                    <Text color="gray">{cmd.desc}</Text>
+                    {cmd.extra && <Text color="white"> {cmd.extra(Object.keys(AGENTS))}</Text>}
                   </>
                 ) : (
                   <>
                     <Text color="gray">  </Text>
-                    <Text color="white">{name}</Text>
+                    <Text color="blue">{cmd.name}</Text>
+                    <Text color="gray">{cmd.desc}</Text>
+                    {cmd.extra && <Text color="white"> {cmd.extra(Object.keys(AGENTS))}</Text>}
                   </>
                 )}
               </Box>
+            ))}
+          </Box>
+        )}
+
+        {showFileSuggestions && fileSuggestions.length > 0 && (
+          <Box flexDirection="column" borderStyle="single" borderColor="cyan" marginTop={1}>
+            <Box paddingX={1} paddingY={0} backgroundColor="cyan">
+              <Text color="black" bold>Files (↑↓ Enter)</Text>
+            </Box>
+            {fileSuggestions.slice(0, 8).map((file, i) => (
+              <Box key={i} paddingX={1} paddingY={0}>
+                {i === selectedFileIndex ? (
+                  <>
+                    <Text color="cyan" bold>❯ </Text>
+                    <Text color="white" bold>{file}</Text>
+                  </>
+                ) : (
+                  <>
+                    <Text color="gray">  </Text>
+                    <Text color="white">{file}</Text>
+                  </>
+                )}
+              </Box>
+            ))}
+          </Box>
+        )}
+      </Box>
+
+      {/* Right Sidebar - Plan */}
+      <Box flexDirection="column" width={35} marginLeft={1} flexShrink={0}>
+        <Box borderStyle="single" borderColor="blue" flexDirection="column" marginBottom={1} flexShrink={0}>
+          <Box paddingX={1} paddingY={0} backgroundColor="blue">
+            <Text color="white" bold>Plan</Text>
+          </Box>
+          {isPlanning ? (
+            <Box paddingX={1} paddingY={0}>
+              <Spinner type="dots" />
+              <Text color="gray"> Generating...</Text>
+            </Box>
+          ) : planSteps.length === 0 ? (
+            <Box paddingX={1} paddingY={0}>
+              <Text color="gray" italic>No active plan</Text>
+            </Box>
+          ) : (
+            planSteps.map((step, i) => (
+              <Box key={step.id} paddingX={1} paddingY={0}>
+                {step.status === 'pending' && <Text color="gray">○ </Text>}
+                {step.status === 'running' && <Spinner type="dots" />}
+                {step.status === 'done' && <Text color="cyan">✓ </Text>}
+                {step.status === 'error' && <Text color="red">✗ </Text>}
+                <Text color={step.status === 'done' ? 'gray' : 'white'}>{step.description}</Text>
+              </Box>
             ))
           )}
-          {availableModels.length > 12 && (
+          {stats.currentJob && (
             <Box paddingX={1} paddingY={0}>
-              <Text color="gray" italic>... and {availableModels.length - 12} more</Text>
+              <Spinner type="dots" />
+              <Text color="cyan"> {stats.currentJob}</Text>
             </Box>
           )}
         </Box>
-      )}
+
+        <Box borderStyle="single" borderColor="blue" flexDirection="column" marginBottom={1} flexShrink={0}>
+          <Box paddingX={1} paddingY={0} backgroundColor="blue">
+            <Text color="white" bold>Files ({stats.modifiedFiles.length})</Text>
+          </Box>
+          {stats.modifiedFiles.length === 0 ? (
+            <Box paddingX={1} paddingY={0}>
+              <Text color="gray" italic>No files modified</Text>
+            </Box>
+          ) : (
+            stats.modifiedFiles.slice(-4).reverse().map((file, i) => (
+              <Box key={i} paddingX={1} paddingY={0}>
+                <Text color="cyan">+ </Text>
+                <Text color="white">{file.path.split('/').pop()}</Text>
+                <Text color="gray"> ({formatBytes(file.size)})</Text>
+              </Box>
+            ))
+          )}
+        </Box>
+
+        {showModelSelector && (
+          <Box flexDirection="column" borderStyle="single" borderColor="cyan">
+            <Box paddingX={1} paddingY={0} backgroundColor="cyan">
+              <Text color="black" bold>Select Model (↑↓ Enter) </Text>
+              <Text color="gray">| Esc Cancel</Text>
+            </Box>
+            {availableModels.length === 0 ? (
+              <Box paddingX={1} paddingY={0}>
+                <Spinner type="dots" />
+                <Text color="gray"> Loading...</Text>
+              </Box>
+            ) : (
+              availableModels.slice(0, 10).map((name, i) => (
+                <Box key={i} paddingX={1} paddingY={0}>
+                  {i === modelSelectorIndex ? (
+                    <>
+                      <Text color="cyan" bold>❯ </Text>
+                      <Text color="white" bold>{name}</Text>
+                    </>
+                  ) : (
+                    <>
+                      <Text color="gray">  </Text>
+                      <Text color="white">{name}</Text>
+                    </>
+                  )}
+                </Box>
+              ))
+            )}
+          </Box>
+        )}
+      </Box>
     </Box>
   );
 };

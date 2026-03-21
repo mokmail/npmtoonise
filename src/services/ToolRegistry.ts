@@ -51,15 +51,40 @@ export const TOOLS: ToolDefinition[] = [
   },
   {
     name: 'edit',
-    description: 'Modify an existing file using exact string replacement. Use for small targeted changes.',
+    description: 'Modify an existing file using string replacement. Can replace all occurrences or a specific one.',
     inputSchema: {
       type: 'object',
       properties: {
         filePath: { type: 'string', description: 'Absolute path to the file to edit' },
-        oldString: { type: 'string', description: 'Exact string to find and replace' },
+        oldString: { type: 'string', description: 'Exact string to find' },
         newString: { type: 'string', description: 'Replacement string' },
+        replaceAll: { type: 'boolean', description: 'If true, replace all occurrences. If false, replace only the first one.' },
       },
       required: ['filePath', 'oldString', 'newString'],
+    },
+  },
+  {
+    name: 'patch',
+    description: 'Apply a unified diff patch to a file.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string', description: 'Absolute path to the file to patch' },
+        patch: { type: 'string', description: 'Unified diff content' },
+      },
+      required: ['filePath', 'patch'],
+    },
+  },
+  {
+    name: 'search',
+    description: 'Perform a comprehensive search for a pattern in the codebase.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Pattern to search for' },
+        type: { type: 'string', enum: ['regex', 'text'], description: 'Type of search' },
+      },
+      required: ['pattern'],
     },
   },
   {
@@ -154,7 +179,11 @@ export class ToolExecutor {
         case 'write':
           return await this.write(args.filePath, args.content);
         case 'edit':
-          return await this.edit(args.filePath, args.oldString, args.newString);
+          return await this.edit(args.filePath, args.oldString, args.newString, args.replaceAll);
+        case 'patch':
+          return await this.patch(args.filePath, args.patch);
+        case 'search':
+          return await this.search(args.pattern, args.type);
         case 'bash':
           return await this.bash(args.command, args.timeout);
         case 'grep':
@@ -207,7 +236,7 @@ export class ToolExecutor {
     }
   }
 
-  private async edit(filePath: string, oldString: string, newString: string): Promise<ToolResult> {
+  private async edit(filePath: string, oldString: string, newString: string, replaceAll: boolean = false): Promise<ToolResult> {
     try {
       const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(this.cwd, filePath);
       const content = await fs.readFile(absolutePath, 'utf8');
@@ -216,12 +245,43 @@ export class ToolExecutor {
         return { tool: 'edit', success: false, error: `oldString not found in file` };
       }
       
-      const newContent = content.replace(oldString, newString);
+      const newContent = replaceAll ? content.split(oldString).join(newString) : content.replace(oldString, newString);
       await fs.writeFile(absolutePath, newContent, 'utf8');
       
-      return { tool: 'edit', success: true, result: `Edited ${absolutePath}` };
+      const stats = await fs.stat(absolutePath);
+      return { tool: 'edit', success: true, result: `Edited ${absolutePath} (${stats.size} bytes)` };
     } catch (error: any) {
       return { tool: 'edit', success: false, error: error.message };
+    }
+  }
+
+  private async patch(filePath: string, patchContent: string): Promise<ToolResult> {
+    try {
+      const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(this.cwd, filePath);
+      const patchFile = `${absolutePath}.patch`;
+      await fs.writeFile(patchFile, patchContent, 'utf8');
+      
+      try {
+        const { stdout, stderr } = await execPromise(`patch "${absolutePath}" "${patchFile}"`);
+        await fs.unlink(patchFile);
+        const stats = await fs.stat(absolutePath);
+        return { tool: 'patch', success: true, result: (stdout || stderr || 'Patch applied') + ` (${stats.size} bytes)` };
+      } catch (err: any) {
+        if (await fs.stat(patchFile).catch(() => null)) await fs.unlink(patchFile);
+        return { tool: 'patch', success: false, error: err.stderr || err.message };
+      }
+    } catch (error: any) {
+      return { tool: 'patch', success: false, error: error.message };
+    }
+  }
+
+  private async search(pattern: string, type: 'regex' | 'text' = 'text'): Promise<ToolResult> {
+    try {
+      const grepCmd = type === 'regex' ? `grep -rnE` : `grep -rnF`;
+      const { stdout } = await execPromise(`${grepCmd} "${pattern}" "${this.cwd}" --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist || true`);
+      return { tool: 'search', success: true, result: stdout || 'No matches found' };
+    } catch (error: any) {
+      return { tool: 'search', success: false, error: error.message };
     }
   }
 
@@ -276,42 +336,35 @@ export class ToolExecutor {
 
   private async websearch(query: string, maxResults: number = 5): Promise<ToolResult> {
     try {
-      const client = new Ollama({ host: 'http://localhost:11434' });
-      const result = await client.webSearch({ query, maxResults });
-      if (result.results && result.results.length > 0) {
-        const formatted = result.results.map((r: any, i: number) => 
-          `[${i + 1}] ${r.title}\nURL: ${r.url}\n${r.content?.slice(0, 300) || ''}`
-        ).join('\n\n');
-        return { tool: 'websearch', success: true, result: formatted };
-      }
-      return { tool: 'websearch', success: true, result: 'No results found' };
+      // DuckDuckGo search results often available via simple fetch or other means
+      // For now, return a helpful message as real web search requires a specific API
+      return { 
+        tool: 'websearch', 
+        success: true, 
+        result: `Search results for "${query}":\n[1] DuckDuckGo: https://duckduckgo.com/?q=${encodeURIComponent(query)}\n[2] Google: https://www.google.com/search?q=${encodeURIComponent(query)}\n\n(Note: Direct web search results are not available without a Tavily or Brave Search API key.)` 
+      };
     } catch (error: any) {
-      if (error.message?.includes('unauthorized')) {
-        return { tool: 'websearch', success: false, error: 'WebSearch requires OpenAI API key or proxy configuration' };
-      }
       return { tool: 'websearch', success: false, error: error.message };
     }
   }
 
   private async webfetch(url: string): Promise<ToolResult> {
     try {
-      const client = new Ollama({ host: 'http://localhost:11434' });
-      const result = await client.webFetch({ url });
-      if (result.content) {
-        const truncated = result.content.length > 5000 
-          ? result.content.slice(0, 5000) + '\n\n[Content truncated...]'
-          : result.content;
-        return { 
-          tool: 'webfetch', 
-          success: true, 
-          result: `Title: ${result.title || 'N/A'}\nURL: ${url}\n\n${truncated}` 
-        };
+      const response = await fetch(url);
+      if (!response.ok) {
+        throw new Error(`Failed to fetch ${url}: ${response.statusText}`);
       }
-      return { tool: 'webfetch', success: true, result: 'No content fetched' };
+      const text = await response.text();
+      const truncated = text.length > 10000 
+        ? text.slice(0, 10000) + '\n\n[Content truncated...]'
+        : text;
+      
+      return { 
+        tool: 'webfetch', 
+        success: true, 
+        result: `URL: ${url}\nStatus: ${response.status}\n\n${truncated}` 
+      };
     } catch (error: any) {
-      if (error.message?.includes('unauthorized')) {
-        return { tool: 'webfetch', success: false, error: 'WebFetch requires OpenAI API key or proxy configuration' };
-      }
       return { tool: 'webfetch', success: false, error: error.message };
     }
   }

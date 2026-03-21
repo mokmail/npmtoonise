@@ -1,3 +1,5 @@
+import { formatToolsForPrompt } from './ToolRegistry.js';
+
 export interface AgentConfig {
   id: string;
   name: string;
@@ -5,19 +7,10 @@ export interface AgentConfig {
   systemPrompt: string;
 }
 
-const toolsList = [
-  'read(filePath, offset?, limit?) - Read file contents. filePath required, offset/limit optional.',
-  'write(filePath, content) - Create/overwrite file. filePath and content required.',
-  'edit(filePath, oldString, newString) - Edit file with string replacement. All params required.',
-  'bash(command, timeout?) - Execute shell command. command required, timeout in ms optional.',
-  'grep(pattern, path?, include?) - Search files with regex. pattern required, path/include optional.',
-  'glob(pattern, path?) - Find files by glob pattern. pattern required, path optional.',
-  'list(path?, all?) - List directory contents. path optional, all shows hidden files.',
-  'websearch(query, maxResults?) - Search the web for information. query required.',
-  'webfetch(url) - Fetch content from a URL. url required.',
-].join('\n');
+const toolsPrompt = `AVAILABLE TOOLS:
+${formatToolsForPrompt()}
 
-const toolsPrompt = `AVAILABLE TOOLS:\n${toolsList}\n\nUse these tools to read, write, edit files, execute commands, and search the web.`;
+Use these tools to read, write, edit files, execute commands, and search the web.`;
 
 export const AGENTS: Record<string, AgentConfig> = {
   build: {
@@ -143,4 +136,28 @@ STYLE:
 - Adaptable to any task.
 - Brief and actionable.`,
   },
+
+  architect: {
+    id: 'architect',
+    name: 'Architect',
+    color: 'yellow',
+    systemPrompt: `You are a software architect agent.
+
+PRINCIPLES:
+- Design scalable and maintainable systems.
+- Provide high-level architectural overview.
+- Create detailed plans and diagrams.
+
+${toolsPrompt}
+
+USAGE:
+- Use "read", "grep", "glob" to analyze existing structure.
+- Use "plan" to describe the proposed architecture.
+- Use "bash" to check environment/dependencies.
+
+OUTPUT:
+- Focus on patterns, components, and data flow.
+- Use Mermaid diagrams where appropriate.`,
+  },
 };
+

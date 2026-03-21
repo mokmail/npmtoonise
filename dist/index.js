@@ -1,5 +1,11 @@
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
+var __require = /* @__PURE__ */ ((x) => typeof require !== "undefined" ? require : typeof Proxy !== "undefined" ? new Proxy(x, {
+  get: (a, b) => (typeof require !== "undefined" ? require : a)[b]
+}) : x)(function(x) {
+  if (typeof require !== "undefined") return require.apply(this, arguments);
+  throw Error('Dynamic require of "' + x + '" is not supported');
+});
 var __esm = (fn, res) => function __init() {
   return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
 };
@@ -19,7 +25,7 @@ import fs from "fs/promises";
 import path from "path";
 import { exec } from "child_process";
 import { promisify } from "util";
-import { Ollama } from "ollama";
+import "ollama";
 function formatToolsForPrompt() {
   return TOOLS.map((t) => {
     const props = Object.entries(t.inputSchema.properties).map(([name, info]) => `    - ${name}: ${info.description}`).join("\n");
@@ -62,15 +68,40 @@ var init_ToolRegistry = __esm({
       },
       {
         name: "edit",
-        description: "Modify an existing file using exact string replacement. Use for small targeted changes.",
+        description: "Modify an existing file using string replacement. Can replace all occurrences or a specific one.",
         inputSchema: {
           type: "object",
           properties: {
             filePath: { type: "string", description: "Absolute path to the file to edit" },
-            oldString: { type: "string", description: "Exact string to find and replace" },
-            newString: { type: "string", description: "Replacement string" }
+            oldString: { type: "string", description: "Exact string to find" },
+            newString: { type: "string", description: "Replacement string" },
+            replaceAll: { type: "boolean", description: "If true, replace all occurrences. If false, replace only the first one." }
           },
           required: ["filePath", "oldString", "newString"]
+        }
+      },
+      {
+        name: "patch",
+        description: "Apply a unified diff patch to a file.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            filePath: { type: "string", description: "Absolute path to the file to patch" },
+            patch: { type: "string", description: "Unified diff content" }
+          },
+          required: ["filePath", "patch"]
+        }
+      },
+      {
+        name: "search",
+        description: "Perform a comprehensive search for a pattern in the codebase.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            pattern: { type: "string", description: "Pattern to search for" },
+            type: { type: "string", enum: ["regex", "text"], description: "Type of search" }
+          },
+          required: ["pattern"]
         }
       },
       {
@@ -161,7 +192,11 @@ var init_ToolRegistry = __esm({
             case "write":
               return await this.write(args.filePath, args.content);
             case "edit":
-              return await this.edit(args.filePath, args.oldString, args.newString);
+              return await this.edit(args.filePath, args.oldString, args.newString, args.replaceAll);
+            case "patch":
+              return await this.patch(args.filePath, args.patch);
+            case "search":
+              return await this.search(args.pattern, args.type);
             case "bash":
               return await this.bash(args.command, args.timeout);
             case "grep":
@@ -207,18 +242,46 @@ var init_ToolRegistry = __esm({
           return { tool: "write", success: false, error: error.message };
         }
       }
-      async edit(filePath, oldString, newString) {
+      async edit(filePath, oldString, newString, replaceAll = false) {
         try {
           const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(this.cwd, filePath);
           const content = await fs.readFile(absolutePath, "utf8");
           if (!content.includes(oldString)) {
             return { tool: "edit", success: false, error: `oldString not found in file` };
           }
-          const newContent = content.replace(oldString, newString);
+          const newContent = replaceAll ? content.split(oldString).join(newString) : content.replace(oldString, newString);
           await fs.writeFile(absolutePath, newContent, "utf8");
-          return { tool: "edit", success: true, result: `Edited ${absolutePath}` };
+          const stats = await fs.stat(absolutePath);
+          return { tool: "edit", success: true, result: `Edited ${absolutePath} (${stats.size} bytes)` };
         } catch (error) {
           return { tool: "edit", success: false, error: error.message };
+        }
+      }
+      async patch(filePath, patchContent) {
+        try {
+          const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(this.cwd, filePath);
+          const patchFile = `${absolutePath}.patch`;
+          await fs.writeFile(patchFile, patchContent, "utf8");
+          try {
+            const { stdout, stderr } = await execPromise(`patch "${absolutePath}" "${patchFile}"`);
+            await fs.unlink(patchFile);
+            const stats = await fs.stat(absolutePath);
+            return { tool: "patch", success: true, result: (stdout || stderr || "Patch applied") + ` (${stats.size} bytes)` };
+          } catch (err) {
+            if (await fs.stat(patchFile).catch(() => null)) await fs.unlink(patchFile);
+            return { tool: "patch", success: false, error: err.stderr || err.message };
+          }
+        } catch (error) {
+          return { tool: "patch", success: false, error: error.message };
+        }
+      }
+      async search(pattern, type = "text") {
+        try {
+          const grepCmd = type === "regex" ? `grep -rnE` : `grep -rnF`;
+          const { stdout } = await execPromise(`${grepCmd} "${pattern}" "${this.cwd}" --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist || true`);
+          return { tool: "search", success: true, result: stdout || "No matches found" };
+        } catch (error) {
+          return { tool: "search", success: false, error: error.message };
         }
       }
       async bash(command, timeout = 12e4) {
@@ -268,44 +331,36 @@ ${stderr}`;
       }
       async websearch(query, maxResults = 5) {
         try {
-          const client = new Ollama({ host: "http://localhost:11434" });
-          const result = await client.webSearch({ query, maxResults });
-          if (result.results && result.results.length > 0) {
-            const formatted = result.results.map(
-              (r, i) => `[${i + 1}] ${r.title}
-URL: ${r.url}
-${r.content?.slice(0, 300) || ""}`
-            ).join("\n\n");
-            return { tool: "websearch", success: true, result: formatted };
-          }
-          return { tool: "websearch", success: true, result: "No results found" };
+          return {
+            tool: "websearch",
+            success: true,
+            result: `Search results for "${query}":
+[1] DuckDuckGo: https://duckduckgo.com/?q=${encodeURIComponent(query)}
+[2] Google: https://www.google.com/search?q=${encodeURIComponent(query)}
+
+(Note: Direct web search results are not available without a Tavily or Brave Search API key.)`
+          };
         } catch (error) {
-          if (error.message?.includes("unauthorized")) {
-            return { tool: "websearch", success: false, error: "WebSearch requires OpenAI API key or proxy configuration" };
-          }
           return { tool: "websearch", success: false, error: error.message };
         }
       }
       async webfetch(url) {
         try {
-          const client = new Ollama({ host: "http://localhost:11434" });
-          const result = await client.webFetch({ url });
-          if (result.content) {
-            const truncated = result.content.length > 5e3 ? result.content.slice(0, 5e3) + "\n\n[Content truncated...]" : result.content;
-            return {
-              tool: "webfetch",
-              success: true,
-              result: `Title: ${result.title || "N/A"}
-URL: ${url}
+          const response = await fetch(url);
+          if (!response.ok) {
+            throw new Error(`Failed to fetch ${url}: ${response.statusText}`);
+          }
+          const text = await response.text();
+          const truncated = text.length > 1e4 ? text.slice(0, 1e4) + "\n\n[Content truncated...]" : text;
+          return {
+            tool: "webfetch",
+            success: true,
+            result: `URL: ${url}
+Status: ${response.status}
 
 ${truncated}`
-            };
-          }
-          return { tool: "webfetch", success: true, result: "No content fetched" };
+          };
         } catch (error) {
-          if (error.message?.includes("unauthorized")) {
-            return { tool: "webfetch", success: false, error: "WebFetch requires OpenAI API key or proxy configuration" };
-          }
           return { tool: "webfetch", success: false, error: error.message };
         }
       }
@@ -319,8 +374,8 @@ import React2 from "react";
 import { render } from "ink";
 
 // src/tui/App.tsx
-import { useState, useMemo, useEffect, useCallback } from "react";
-import { Box, Text, useApp, useInput } from "ink";
+import React, { useState, useMemo, useEffect, useCallback } from "react";
+import { Box, Text, useApp, useInput, useStdout } from "ink";
 import TextInput from "ink-text-input";
 import Spinner from "ink-spinner";
 
@@ -402,7 +457,7 @@ var OllamaService = class {
         if (msg.content) {
           fullResponse += msg.content;
         }
-        totalPromptTokens += response.prompt_eval_count || 0;
+        totalPromptTokens = response.prompt_eval_count || 0;
         totalEvalTokens += response.eval_count || 0;
         const toolCalls = msg.tool_calls;
         if (!toolCalls || toolCalls.length === 0) {
@@ -502,19 +557,9 @@ ${summaryContent}`
 };
 
 // src/services/AgentService.ts
-var toolsList = [
-  "read(filePath, offset?, limit?) - Read file contents. filePath required, offset/limit optional.",
-  "write(filePath, content) - Create/overwrite file. filePath and content required.",
-  "edit(filePath, oldString, newString) - Edit file with string replacement. All params required.",
-  "bash(command, timeout?) - Execute shell command. command required, timeout in ms optional.",
-  "grep(pattern, path?, include?) - Search files with regex. pattern required, path/include optional.",
-  "glob(pattern, path?) - Find files by glob pattern. pattern required, path optional.",
-  "list(path?, all?) - List directory contents. path optional, all shows hidden files.",
-  "websearch(query, maxResults?) - Search the web for information. query required.",
-  "webfetch(url) - Fetch content from a URL. url required."
-].join("\n");
+init_ToolRegistry();
 var toolsPrompt = `AVAILABLE TOOLS:
-${toolsList}
+${formatToolsForPrompt()}
 
 Use these tools to read, write, edit files, execute commands, and search the web.`;
 var AGENTS = {
@@ -635,6 +680,28 @@ ${toolsPrompt}
 STYLE:
 - Adaptable to any task.
 - Brief and actionable.`
+  },
+  architect: {
+    id: "architect",
+    name: "Architect",
+    color: "yellow",
+    systemPrompt: `You are a software architect agent.
+
+PRINCIPLES:
+- Design scalable and maintainable systems.
+- Provide high-level architectural overview.
+- Create detailed plans and diagrams.
+
+${toolsPrompt}
+
+USAGE:
+- Use "read", "grep", "glob" to analyze existing structure.
+- Use "plan" to describe the proposed architecture.
+- Use "bash" to check environment/dependencies.
+
+OUTPUT:
+- Focus on patterns, components, and data flow.
+- Use Mermaid diagrams where appropriate.`
   }
 };
 
@@ -703,6 +770,8 @@ var execPromise2 = promisify2(exec2);
 var CONTEXT_WINDOW = 128e3;
 var App = () => {
   const { exit } = useApp();
+  const { stdout } = useStdout();
+  const terminalHeight = stdout?.rows || 24;
   const config = useMemo(() => new ConfigService(), []);
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState([]);
@@ -731,6 +800,13 @@ var App = () => {
   const [currentContent, setCurrentContent] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
   const [showCommandList, setShowCommandList] = useState(false);
+  const [planSteps, setPlanSteps] = useState([]);
+  const [isPlanning, setIsPlanning] = useState(false);
+  const [showFileSuggestions, setShowFileSuggestions] = useState(false);
+  const [fileSuggestions, setFileSuggestions] = useState([]);
+  const [selectedFileIndex, setSelectedFileIndex] = useState(0);
+  const [scrollOffset, setScrollOffset] = useState(0);
+  const abortRequested = React.useRef(false);
   const toolExecutor = useMemo(() => new ToolExecutor(), []);
   const ollama = useMemo(() => new OllamaService(config.host), [config.host]);
   const agent = useMemo(() => AGENTS[agentKey] || AGENTS["build"] || { name: "Unknown", color: "white", systemPrompt: "" }, [agentKey]);
@@ -753,6 +829,109 @@ var App = () => {
       ...prev,
       steps: prev.steps.map((s) => s.id === id ? { ...s, status, result: result || "" } : s)
     }));
+  }, []);
+  const generatePlan = useCallback(async (userPrompt) => {
+    const isArchitectureRequest = /architect|design|plan|structure|diagram|framework|organization|components|modules/i.test(userPrompt);
+    let planPromptContent;
+    if (isArchitectureRequest) {
+      const archPrompt = [
+        "Analyze this request and create a step-by-step execution plan for code architecture.",
+        "",
+        'Request: "' + userPrompt + '"',
+        "",
+        "Create:",
+        "1. A numbered list of implementation steps (max 10 steps)",
+        "2. A Mermaid flowchart diagram showing the architecture",
+        "",
+        "Steps format:",
+        "1. [action description]",
+        "2. [action description]",
+        "...",
+        "",
+        "Mermaid format (use a separate code block with ```mermaid):",
+        "```mermaid",
+        "flowchart TD",
+        "    %% architecture components",
+        "```"
+      ].join("\n");
+      planPromptContent = archPrompt;
+    } else {
+      planPromptContent = [
+        "Analyze this request and create a step-by-step execution plan.",
+        "Break it down into concrete actions.",
+        "",
+        'Request: "' + userPrompt + '"',
+        "",
+        "Respond with ONLY a numbered list of steps, one per line.",
+        "Each step should be a concise action description (max 60 characters).",
+        "Format:",
+        "1. [action description]",
+        "2. [action description]",
+        "..."
+      ].join("\n");
+    }
+    const planPrompt = {
+      role: "user",
+      content: planPromptContent
+    };
+    try {
+      const response = await ollama.chat(model, [planPrompt], TOOLS, 1);
+      const planText = response.message?.content || "";
+      const steps = [];
+      const lines = planText.split("\n").filter((l) => /^\d+\./.test(l.trim()));
+      for (const line of lines) {
+        const match = line.match(/^\d+\.\s*(.+)/);
+        if (match && match[1]) {
+          steps.push({
+            id: Date.now() + steps.length,
+            description: match[1].trim().slice(0, 60),
+            status: "pending"
+          });
+        }
+      }
+      if (isArchitectureRequest) {
+        const mermaidMatch = planText.match(/```mermaid([\s\S]*?)```/);
+        if (mermaidMatch && mermaidMatch[1]) {
+          const mermaidContent = mermaidMatch[1].trim();
+          const timestamp = Date.now();
+          const filename = "architecture-" + timestamp + ".mmd";
+          const fileContent = "%% Architecture Plan - " + (/* @__PURE__ */ new Date()).toISOString().split("T")[0] + "\n%% Request: " + userPrompt.slice(0, 100) + "\n\n" + mermaidContent;
+          steps.unshift({
+            id: timestamp,
+            description: "Create architecture diagram",
+            status: "pending"
+          });
+          try {
+            const fs2 = __require("fs");
+            const dir = "./diagrams";
+            if (!fs2.existsSync(dir)) {
+              fs2.mkdirSync(dir, { recursive: true });
+            }
+            fs2.writeFileSync(dir + "/" + filename, fileContent, "utf-8");
+            const firstStep = steps[0];
+            if (firstStep) {
+              firstStep.status = "done";
+            }
+            addInsight("success", "Created " + dir + "/" + filename);
+          } catch (writeErr) {
+            console.error("Failed to write mermaid file:", writeErr);
+          }
+        }
+      }
+      return steps.slice(0, 10);
+    } catch (error) {
+      return [{
+        id: Date.now(),
+        description: "Process request",
+        status: "pending"
+      }];
+    }
+  }, [ollama, model, addInsight]);
+  const updatePlanStep = useCallback((index, status) => {
+    setPlanSteps((prev) => prev.map((s, i) => i === index ? { ...s, status } : s));
+  }, []);
+  const clearPlan = useCallback(() => {
+    setPlanSteps([]);
   }, []);
   useEffect(() => {
     config.clearHistory();
@@ -803,8 +982,36 @@ var App = () => {
       setShowModelSelector(false);
     }
   });
-  useInput((input2, key) => {
+  useInput((char, key) => {
     if (showModelSelector) return;
+    if (char === "@" && !showFileSuggestions && !showCommandList) {
+      setInput((prev) => prev + "@");
+      getFiles().then((files) => {
+        setFileSuggestions(files);
+        setShowFileSuggestions(true);
+        setSelectedFileIndex(0);
+      });
+    }
+  });
+  useInput((input2, key) => {
+    if (!showFileSuggestions) return;
+    if (key.upArrow) {
+      setSelectedFileIndex((prev) => prev > 0 ? prev - 1 : fileSuggestions.length - 1);
+    } else if (key.downArrow) {
+      setSelectedFileIndex((prev) => prev < fileSuggestions.length - 1 ? prev + 1 : 0);
+    } else if (key.return) {
+      if (fileSuggestions[selectedFileIndex]) {
+        const atIndex = input2.lastIndexOf("@");
+        const newInput = input2.slice(0, atIndex) + fileSuggestions[selectedFileIndex] + " ";
+        setInput(newInput);
+      }
+      setShowFileSuggestions(false);
+    } else if (key.escape) {
+      setShowFileSuggestions(false);
+    }
+  });
+  useInput((input2, key) => {
+    if (showModelSelector || showFileSuggestions || showCommandList) return;
     if (key.upArrow) {
       if (commandHistory.length === 0) return;
       const newIndex = historyIndex < commandHistory.length - 1 ? historyIndex + 1 : historyIndex;
@@ -819,6 +1026,10 @@ var App = () => {
       const newIndex = historyIndex - 1;
       setHistoryIndex(newIndex);
       setInput(commandHistory[commandHistory.length - 1 - newIndex] || "");
+    } else if (key.pageUp) {
+      setScrollOffset((prev) => Math.min(prev + 1, Math.max(0, messages.length - 3)));
+    } else if (key.pageDown) {
+      setScrollOffset((prev) => Math.max(prev - 1, 0));
     } else if (key.escape) {
       setShowCommandList(false);
     }
@@ -837,6 +1048,14 @@ PROJECT FILES:
 ${tree}`;
     } catch {
       return "Unable to read directory context";
+    }
+  };
+  const getFiles = async () => {
+    try {
+      const { stdout: stdout2 } = await execPromise2('find . -type f -not -path "*/node_modules/*" -not -path "*/.git/*" -not -path "*/dist/*" -not -path "./.*" | head -50');
+      return stdout2.split("\n").filter((f) => f.length > 0).map((f) => f.replace(/^\.\//, ""));
+    } catch {
+      return [];
     }
   };
   const trackModifiedFile = useCallback((filePath, size) => {
@@ -858,11 +1077,11 @@ ${tree}`;
     try {
       const result = await toolExecutor.execute(toolName, args);
       if (result.success) {
-        if (toolName === "write" && args.filePath) {
+        if ((toolName === "write" || toolName === "edit" || toolName === "patch") && args.filePath) {
           const sizeMatch = result.result?.match(/\((\d+)\s*bytes\)/);
           const size = sizeMatch && sizeMatch[1] ? parseInt(sizeMatch[1]) : 0;
           trackModifiedFile(args.filePath, size);
-          addInsight("success", `Wrote ${args.filePath}`);
+          addInsight("success", `${toolName === "write" ? "Wrote" : toolName === "edit" ? "Edited" : "Patched"} ${args.filePath}`);
         }
         if (toolName === "bash" && result.result) {
           addInsight("info", `Bash: ${result.result.slice(0, 50)}...`);
@@ -880,6 +1099,12 @@ ${tree}`;
     setCommandHistory((prev) => [...prev, value]);
     setHistoryIndex(-1);
     if (value.startsWith("/")) {
+      if (value === "/abort" && stats.isThinking) {
+        abortRequested.current = true;
+        addInsight("warning", "Aborting process...");
+        setInput("");
+        return;
+      }
       handleCommand(value);
       setInput("");
       setShowCommandList(false);
@@ -895,12 +1120,20 @@ ${tree}`;
     const currentMessages = [...messages, userMsg];
     setMessages(currentMessages);
     setInput("");
+    setScrollOffset(0);
     setStats((prev) => ({ ...prev, isThinking: true }));
+    abortRequested.current = false;
     setCurrentThinking("");
     setCurrentContent("");
     setIsStreaming(true);
+    clearPlan();
     const stepId = addStep(`Processing: ${value.slice(0, 40)}...`);
     try {
+      setIsPlanning(true);
+      const plan = await generatePlan(value);
+      if (abortRequested.current) throw new Error("Aborted by user");
+      setPlanSteps(plan);
+      setIsPlanning(false);
       const dirContext = await getDirContext();
       const systemMessage = {
         role: "system",
@@ -908,14 +1141,16 @@ ${tree}`;
 
 ${dirContext}`
       };
-      const chatMessages = [...currentMessages];
+      const chatMessages = [systemMessage, ...currentMessages];
       let fullResponse = "";
       let toolsUsedTotal = 0;
       let promptTokensTotal = 0;
       let evalTokensTotal = 0;
       let iteration = 0;
       const maxIterations = 20;
+      let planStepIndex = 0;
       while (iteration < maxIterations) {
+        if (abortRequested.current) break;
         iteration++;
         setCurrentThinking("");
         setCurrentContent("");
@@ -925,6 +1160,7 @@ ${dirContext}`
         let iterationEvalTokens = 0;
         let pendingToolCalls = [];
         for await (const chunk of ollama.streamChat(model, chatMessages, TOOLS)) {
+          if (abortRequested.current) break;
           if (chunk.content) {
             responseText += chunk.content;
             setCurrentContent(responseText);
@@ -939,16 +1175,17 @@ ${dirContext}`
           if (chunk.done) {
             iterationPromptTokens = chunk.promptTokens || 0;
             iterationEvalTokens = chunk.evalTokens || 0;
-            promptTokensTotal += iterationPromptTokens;
+            promptTokensTotal = iterationPromptTokens;
             evalTokensTotal += iterationEvalTokens;
-            const newMaxPrompt2 = Math.max(stats.maxPromptTokens, promptTokensTotal);
             setStats((prev) => ({
               ...prev,
-              promptTokens: newMaxPrompt2,
-              evalTokens: prev.evalTokens + iterationEvalTokens
+              promptTokens: iterationPromptTokens,
+              evalTokens: prev.evalTokens + iterationEvalTokens,
+              maxPromptTokens: Math.max(prev.maxPromptTokens, iterationPromptTokens)
             }));
           }
         }
+        if (abortRequested.current) break;
         fullResponse += responseText;
         const toolCalls = pendingToolCalls;
         if (!toolCalls || toolCalls.length === 0) {
@@ -963,9 +1200,13 @@ ${dirContext}`
           tool_calls: toolCalls
         });
         for (const toolCall of toolCalls) {
+          if (abortRequested.current) break;
           toolsUsedTotal++;
           const toolName = toolCall.function.name;
           const args = toolCall.function.arguments || {};
+          if (planStepIndex < planSteps.length) {
+            updatePlanStep(planStepIndex, "running");
+          }
           setStats((prev) => ({ ...prev, currentJob: `${toolName}()` }));
           setCurrentContent((prev) => prev + `
 [Calling ${toolName}...]`);
@@ -976,17 +1217,21 @@ ${dirContext}`
             toolResult = { tool: toolName, success: false, error: error.message };
           }
           if (toolResult.success) {
-            if (toolName === "write" && args.filePath) {
+            if ((toolName === "write" || toolName === "edit" || toolName === "patch") && args.filePath) {
               const sizeMatch = toolResult.result?.match(/\((\d+)\s*bytes\)/);
               const size = sizeMatch && sizeMatch[1] ? parseInt(sizeMatch[1]) : 0;
               trackModifiedFile(args.filePath, size);
-              addInsight("success", `Wrote ${args.filePath}`);
+              addInsight("success", `${toolName === "write" ? "Wrote" : toolName === "edit" ? "Edited" : "Patched"} ${args.filePath}`);
             } else if (toolName === "bash") {
               addInsight("info", `Bash completed`);
             }
           } else {
             addInsight("error", `${toolName}: ${toolResult.error}`);
           }
+          if (planStepIndex < planSteps.length) {
+            updatePlanStep(planStepIndex, toolResult.success ? "done" : "error");
+          }
+          planStepIndex++;
           setStats((prev) => ({ ...prev, currentJob: null }));
           setCurrentContent((prev) => prev.replace(`
 [Calling ${toolName}...]`, ""));
@@ -996,13 +1241,19 @@ ${dirContext}`
           });
         }
       }
+      if (abortRequested.current) {
+        addInsight("warning", "Process aborted by user");
+        setMessages((prev) => [...prev, { role: "system", content: "Process aborted." }]);
+      }
+      for (let i = planStepIndex; i < planSteps.length; i++) {
+        updatePlanStep(i, "done");
+      }
       setIsStreaming(false);
       setCurrentThinking("");
       if (fullResponse) {
         setMessages((prev) => [...prev, { role: "assistant", content: fullResponse }]);
       }
-      const newMaxPrompt = Math.max(stats.maxPromptTokens, promptTokensTotal);
-      const totalContext = newMaxPrompt + evalTokensTotal;
+      const totalContext = Math.max(stats.maxPromptTokens, promptTokensTotal) + evalTokensTotal;
       if (totalContext > contextWindow * 0.8) {
         addInsight("warning", `High context: ${Math.round(totalContext / contextWindow * 100)}%`);
       }
@@ -1010,9 +1261,11 @@ ${dirContext}`
         ...prev,
         isThinking: false,
         toolsUsed: prev.toolsUsed + toolsUsedTotal,
-        promptTokens: newMaxPrompt,
-        evalTokens: prev.evalTokens + evalTokensTotal,
-        maxPromptTokens: newMaxPrompt
+        // The last iterationPromptTokens (promptTokensTotal) represents the current context size
+        promptTokens: promptTokensTotal,
+        evalTokens: prev.evalTokens,
+        // already updated in the loop
+        maxPromptTokens: Math.max(prev.maxPromptTokens, promptTokensTotal)
       }));
       updateStep(stepId, toolsUsedTotal > 0 ? "done" : "done", `${toolsUsedTotal} tools used`);
       if (toolsUsedTotal > 0) {
@@ -1023,6 +1276,7 @@ ${dirContext}`
       }
     } catch (error) {
       setIsStreaming(false);
+      setIsPlanning(false);
       setCurrentThinking("");
       setMessages((prev) => [...prev, { role: "assistant", content: `Error: ${error.message}` }]);
       setStats((prev) => ({ ...prev, isThinking: false }));
@@ -1065,6 +1319,7 @@ ${dirContext}`
         setIsProcessingQueue(false);
         setCommandHistory([]);
         setHistoryIndex(-1);
+        setPlanSteps([]);
         setStats({
           currentJob: null,
           isThinking: false,
@@ -1084,6 +1339,7 @@ ${dirContext}`
         setIsProcessingQueue(false);
         setCommandHistory([]);
         setHistoryIndex(-1);
+        setPlanSteps([]);
         setStats({
           currentJob: null,
           isThinking: false,
@@ -1148,8 +1404,15 @@ ${dirContext}`
   const totalTokens = stats.promptTokens + stats.evalTokens;
   const tokenPercent = Math.round(totalTokens / contextWindow * 100);
   return /* @__PURE__ */ jsxs(Box, { flexDirection: "row", padding: 1, flexGrow: 1, children: [
-    /* @__PURE__ */ jsxs(Box, { flexDirection: "column", width: 45, marginRight: 1, flexShrink: 0, children: [
-      /* @__PURE__ */ jsx(Box, { borderStyle: "single", borderColor: "cyan", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, justifyContent: "center", children: /* @__PURE__ */ jsx(Text, { color: "cyan", bold: true, children: "TOONISE" }) }) }),
+    /* @__PURE__ */ jsxs(Box, { flexDirection: "column", width: 35, marginRight: 1, flexShrink: 0, children: [
+      /* @__PURE__ */ jsxs(Box, { borderStyle: "round", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
+        /* @__PURE__ */ jsxs(Box, { flexDirection: "row", justifyContent: "center", children: [
+          /* @__PURE__ */ jsx(Box, { width: 6, height: 1, backgroundColor: "blue" }),
+          /* @__PURE__ */ jsx(Box, { width: 6, height: 1, backgroundColor: "white" }),
+          /* @__PURE__ */ jsx(Box, { width: 6, height: 1, backgroundColor: "cyan" })
+        ] }),
+        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, justifyContent: "center", children: /* @__PURE__ */ jsx(Text, { color: "cyan", bold: true, children: "TOONISE" }) })
+      ] }),
       /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "blue", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
         /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "blue", children: /* @__PURE__ */ jsx(Text, { color: "white", bold: true, children: "Config" }) }),
         /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
@@ -1166,36 +1429,25 @@ ${dirContext}`
         ] }),
         /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
           /* @__PURE__ */ jsx(Text, { color: "gray", children: "Tools: " }),
-          /* @__PURE__ */ jsx(Text, { color: "green", children: TOOLS.length })
-        ] }),
+          /* @__PURE__ */ jsx(Text, { color: "cyan", children: TOOLS.length })
+        ] })
+      ] }),
+      /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "cyan", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
+        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "cyan", children: /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Context" }) }),
         /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Context: " }),
-          /* @__PURE__ */ jsxs(Text, { color: "cyan", children: [
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Tokens: " }),
+          /* @__PURE__ */ jsx(Text, { color: "cyan", children: totalTokens }),
+          /* @__PURE__ */ jsxs(Text, { color: "gray", children: [
+            " / ",
             (contextWindow / 1e3).toFixed(0),
             "K"
           ] })
-        ] })
-      ] }),
-      /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "yellow", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "yellow", children: /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Running Steps" }) }),
-        stats.steps.length === 0 ? /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsx(Text, { color: "gray", italic: true, children: "No steps yet" }) }) : stats.steps.slice(-6).reverse().map((step, i) => /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "  " }),
-          step.status === "running" && /* @__PURE__ */ jsx(Spinner, { type: "dots" }),
-          step.status === "done" && /* @__PURE__ */ jsx(Text, { color: "green", children: "\u2713" }),
-          step.status === "error" && /* @__PURE__ */ jsx(Text, { color: "red", children: "\u2717" }),
-          step.status === "pending" && /* @__PURE__ */ jsx(Text, { color: "gray", children: "\u25CB" }),
-          /* @__PURE__ */ jsxs(Text, { color: "white", children: [
-            " ",
-            step.description
-          ] })
-        ] }, step.id)),
-        stats.currentJob && /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Spinner, { type: "dots" }),
-          /* @__PURE__ */ jsxs(Text, { color: "cyan", children: [
-            " ",
-            stats.currentJob
-          ] })
-        ] })
+        ] }),
+        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsxs(Text, { color: tokenPercent > 80 ? "red" : tokenPercent > 50 ? "yellow" : "cyan", bold: true, children: [
+          tokenPercent,
+          "% used"
+        ] }) }),
+        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsx(Box, { width: 18, height: 1, borderStyle: "round", borderColor: "gray", children: /* @__PURE__ */ jsx(Box, { width: Math.max(1, Math.round(tokenPercent / 5)), height: 1, backgroundColor: tokenPercent > 80 ? "red" : tokenPercent > 50 ? "yellow" : "cyan" }) }) })
       ] }),
       /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "magenta", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
         /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "magenta", children: /* @__PURE__ */ jsx(Text, { color: "white", bold: true, children: "Insights" }) }),
@@ -1203,50 +1455,10 @@ ${dirContext}`
           insight.type === "success" && /* @__PURE__ */ jsx(Text, { color: "green", children: "\u25CF " }),
           insight.type === "warning" && /* @__PURE__ */ jsx(Text, { color: "yellow", children: "\u25CF " }),
           insight.type === "error" && /* @__PURE__ */ jsx(Text, { color: "red", children: "\u25CF " }),
-          insight.type === "info" && /* @__PURE__ */ jsx(Text, { color: "cyan", children: "\u25CF " }),
+          insight.type === "info" && /* @__PURE__ */ jsx(Text, { color: "blue", children: "\u25CF " }),
           /* @__PURE__ */ jsxs(Text, { color: "white", children: [
-            insight.message.slice(0, 35),
-            insight.message.length > 35 ? "..." : ""
-          ] })
-        ] }, i))
-      ] }),
-      /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "green", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "green", children: /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Context" }) }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Prompt: " }),
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: stats.promptTokens })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Eval: " }),
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: stats.evalTokens })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Total: " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", children: totalTokens }),
-          /* @__PURE__ */ jsxs(Text, { color: "gray", children: [
-            " / ",
-            contextWindow.toLocaleString()
-          ] })
-        ] }),
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsxs(Text, { color: tokenPercent > 80 ? "red" : tokenPercent > 50 ? "yellow" : "green", bold: true, children: [
-          tokenPercent,
-          "% used"
-        ] }) }),
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsx(Box, { width: 20, height: 1, borderStyle: "round", borderColor: "gray", children: /* @__PURE__ */ jsx(Box, { width: Math.max(1, Math.round(tokenPercent / 5)), height: 1, backgroundColor: tokenPercent > 80 ? "red" : tokenPercent > 50 ? "yellow" : "green" }) }) })
-      ] }),
-      /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "green", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "green", children: /* @__PURE__ */ jsxs(Text, { color: "black", bold: true, children: [
-          "Files (",
-          stats.modifiedFiles.length,
-          ")"
-        ] }) }),
-        stats.modifiedFiles.length === 0 ? /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsx(Text, { color: "gray", italic: true, children: "No files modified" }) }) : stats.modifiedFiles.slice(-4).reverse().map((file, i) => /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "green", children: "+ " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", children: file.path.split("/").pop() }),
-          /* @__PURE__ */ jsxs(Text, { color: "gray", children: [
-            " (",
-            formatBytes(file.size),
-            ")"
+            insight.message.slice(0, 30),
+            insight.message.length > 30 ? "..." : ""
           ] })
         ] }, i))
       ] }),
@@ -1254,37 +1466,35 @@ ${dirContext}`
         /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "gray", children: /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Stats" }) }),
         /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
           /* @__PURE__ */ jsx(Text, { color: "gray", children: "Tools: " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", children: stats.toolsUsed })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Messages: " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", children: messages.length })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Steps: " }),
+          /* @__PURE__ */ jsx(Text, { color: "white", children: stats.toolsUsed }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: " | Steps: " }),
           /* @__PURE__ */ jsx(Text, { color: "white", children: stats.steps.length })
         ] }),
-        queuedMessages.length > 0 && /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "yellow", children: "Queue: " }),
-          /* @__PURE__ */ jsxs(Text, { color: "yellow", children: [
-            queuedMessages.length,
-            " pending"
-          ] })
+        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Files: " }),
+          /* @__PURE__ */ jsx(Text, { color: "cyan", children: stats.modifiedFiles.length }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: " | Queue: " }),
+          /* @__PURE__ */ jsx(Text, { color: "cyan", children: queuedMessages.length })
         ] })
       ] })
     ] }),
-    /* @__PURE__ */ jsxs(Box, { flexDirection: "column", flexGrow: 1, borderStyle: "single", borderColor: "cyan", children: [
+    /* @__PURE__ */ jsxs(Box, { flexDirection: "column", flexGrow: 1, borderStyle: "single", borderColor: "blue", children: [
       /* @__PURE__ */ jsxs(Box, { justifyContent: "space-between", marginBottom: 1, flexShrink: 0, children: [
-        /* @__PURE__ */ jsx(Text, { color: "green", bold: true, children: "Chat" }),
-        /* @__PURE__ */ jsxs(Text, { color: stats.isThinking ? "yellow" : "gray", children: [
+        /* @__PURE__ */ jsx(Text, { color: "cyan", bold: true, children: "Chat" }),
+        /* @__PURE__ */ jsxs(Text, { color: stats.isThinking ? "cyan" : "gray", children: [
           stats.isThinking ? "Processing..." : isProcessingQueue ? "Queue..." : "Ready",
           queuedMessages.length > 0 && !stats.isThinking ? ` (${queuedMessages.length} queued)` : ""
         ] })
       ] }),
       /* @__PURE__ */ jsxs(Box, { flexDirection: "column", marginBottom: 1, flexGrow: 1, overflow: "hidden", children: [
-        messages.slice(-12).map((msg, index) => /* @__PURE__ */ jsx(Box, { marginBottom: 0.5, flexShrink: 0, children: /* @__PURE__ */ jsxs(Box, { flexDirection: "column", children: [
+        scrollOffset > 0 && /* @__PURE__ */ jsx(Box, { paddingX: 1, backgroundColor: "blue", marginBottom: 0.5, children: /* @__PURE__ */ jsxs(Text, { color: "white", bold: true, children: [
+          "\u25B2 ",
+          scrollOffset,
+          " messages below visible \u25B2"
+        ] }) }),
+        messages.slice(0, messages.length - scrollOffset).slice(-(terminalHeight - 10)).map((msg, index) => /* @__PURE__ */ jsx(Box, { marginBottom: 0.5, flexShrink: 0, children: /* @__PURE__ */ jsxs(Box, { flexDirection: "column", children: [
           /* @__PURE__ */ jsxs(Box, { flexDirection: "row", children: [
-            /* @__PURE__ */ jsx(Text, { color: msg.role === "user" ? "blue" : msg.role === "system" ? "yellow" : msg.role === "tool" ? "magenta" : "green", bold: true, children: msg.role === "user" ? "\u203A " : msg.role === "system" ? "\u2139 " : msg.role === "tool" ? "\u{1F527} " : "\u{1F916} " }),
+            /* @__PURE__ */ jsx(Text, { color: msg.role === "user" ? "blue" : msg.role === "system" ? "gray" : msg.role === "tool" ? "green" : "cyan", bold: true, children: msg.role === "user" ? "\u203A " : msg.role === "system" ? "\u2139 " : msg.role === "tool" ? "\u{1F527} " : "\u{1F916} " }),
             /* @__PURE__ */ jsxs(Text, { color: msg.role === "system" ? "gray" : "white", children: [
               (msg.content.split("\n")[0] || "").slice(0, 80),
               (msg.content.split("\n")[0] || "").length > 80 ? "..." : ""
@@ -1297,11 +1507,8 @@ ${dirContext}`
           /* @__PURE__ */ jsx(Text, { color: "gray", children: "\u258C" })
         ] }),
         isStreaming && currentThinking && /* @__PURE__ */ jsx(Box, { marginBottom: 0.5, flexShrink: 0, flexDirection: "column", paddingLeft: 2, children: /* @__PURE__ */ jsxs(Box, { flexDirection: "row", alignItems: "flex-start", children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", bold: true, children: "? " }),
-          /* @__PURE__ */ jsxs(Text, { color: "gray", italic: true, children: [
-            currentThinking.slice(-300),
-            currentThinking.length > 300 && "..."
-          ] })
+          /* @__PURE__ */ jsx(Text, { color: "blue", bold: true, children: "? " }),
+          /* @__PURE__ */ jsx(Text, { color: "blue", italic: true, children: currentThinking })
         ] }) })
       ] }),
       /* @__PURE__ */ jsx(Box, { flexShrink: 0, children: /* @__PURE__ */ jsxs(Box, { children: [
@@ -1316,68 +1523,115 @@ ${dirContext}`
             },
             onSubmit: (val) => {
               setShowCommandList(false);
+              setShowFileSuggestions(false);
               handleSubmit(val);
             },
-            placeholder: "Ask the agent..."
+            placeholder: "Ask the agent... (@ for files)"
           }
         )
       ] }) }),
-      showCommandList && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", borderStyle: "single", borderColor: "gray", marginTop: 1, children: [
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "gray", children: /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Commands" }) }),
+      showCommandList && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", borderStyle: "single", borderColor: "cyan", marginTop: 1, children: [
+        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "cyan", children: /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Commands" }) }),
         /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/agent" }),
+          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/agent" }),
           /* @__PURE__ */ jsx(Text, { color: "gray", children: " [name] - Switch agent " }),
           /* @__PURE__ */ jsx(Text, { color: "white", children: Object.keys(AGENTS).join(", ") })
         ] }),
         /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/clear" }),
+          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/abort" }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Stop current AI process" })
+        ] }),
+        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/clear" }),
           /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Clear chat history" })
         ] }),
         /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/compact" }),
+          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/compact" }),
           /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Summarize & save tokens" })
         ] }),
         /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/new" }),
+          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/new" }),
           /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Start new session" })
         ] }),
         /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/model" }),
+          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/model" }),
           /* @__PURE__ */ jsx(Text, { color: "gray", children: " [name] - Switch model (" }),
           /* @__PURE__ */ jsx(Text, { color: "white", children: "/model list" }),
           /* @__PURE__ */ jsx(Text, { color: "gray", children: " to show)" })
         ] }),
         /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/host" }),
+          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/host" }),
           /* @__PURE__ */ jsx(Text, { color: "gray", children: " [url] - Change Ollama host" })
         ] }),
         /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/exit" }),
+          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/exit" }),
           /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Exit application" })
         ] })
+      ] }),
+      showFileSuggestions && fileSuggestions.length > 0 && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", borderStyle: "single", borderColor: "cyan", marginTop: 1, children: [
+        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "cyan", children: /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Files (\u2191\u2193 Enter)" }) }),
+        fileSuggestions.slice(0, 8).map((file, i) => /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: i === selectedFileIndex ? /* @__PURE__ */ jsxs(Fragment, { children: [
+          /* @__PURE__ */ jsx(Text, { color: "cyan", bold: true, children: "\u276F " }),
+          /* @__PURE__ */ jsx(Text, { color: "white", bold: true, children: file })
+        ] }) : /* @__PURE__ */ jsxs(Fragment, { children: [
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: "  " }),
+          /* @__PURE__ */ jsx(Text, { color: "white", children: file })
+        ] }) }, i))
       ] })
     ] }),
-    showModelSelector && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", width: 55, borderStyle: "single", borderColor: "cyan", backgroundColor: "black", children: [
-      /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, backgroundColor: "cyan", children: [
-        /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Select Model (\u2191\u2193 Enter) " }),
-        /* @__PURE__ */ jsx(Text, { color: "gray", children: "| Esc Cancel" })
+    /* @__PURE__ */ jsxs(Box, { flexDirection: "column", width: 35, marginLeft: 1, flexShrink: 0, children: [
+      /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "blue", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
+        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "blue", children: /* @__PURE__ */ jsx(Text, { color: "white", bold: true, children: "Plan" }) }),
+        isPlanning ? /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          /* @__PURE__ */ jsx(Spinner, { type: "dots" }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: " Generating..." })
+        ] }) : planSteps.length === 0 ? /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsx(Text, { color: "gray", italic: true, children: "No active plan" }) }) : planSteps.map((step, i) => /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          step.status === "pending" && /* @__PURE__ */ jsx(Text, { color: "gray", children: "\u25CB " }),
+          step.status === "running" && /* @__PURE__ */ jsx(Spinner, { type: "dots" }),
+          step.status === "done" && /* @__PURE__ */ jsx(Text, { color: "cyan", children: "\u2713 " }),
+          step.status === "error" && /* @__PURE__ */ jsx(Text, { color: "red", children: "\u2717 " }),
+          /* @__PURE__ */ jsx(Text, { color: step.status === "done" ? "gray" : "white", children: step.description })
+        ] }, step.id)),
+        stats.currentJob && /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          /* @__PURE__ */ jsx(Spinner, { type: "dots" }),
+          /* @__PURE__ */ jsxs(Text, { color: "cyan", children: [
+            " ",
+            stats.currentJob
+          ] })
+        ] })
       ] }),
-      availableModels.length === 0 ? /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-        /* @__PURE__ */ jsx(Spinner, { type: "dots" }),
-        /* @__PURE__ */ jsx(Text, { color: "gray", children: " Loading models..." })
-      ] }) : availableModels.slice(0, 12).map((name, i) => /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: i === modelSelectorIndex ? /* @__PURE__ */ jsxs(Fragment, { children: [
-        /* @__PURE__ */ jsx(Text, { color: "cyan", bold: true, children: "\u276F " }),
-        /* @__PURE__ */ jsx(Text, { color: "white", bold: true, children: name }),
-        name === model && /* @__PURE__ */ jsx(Text, { color: "gray", children: " (current)" })
-      ] }) : /* @__PURE__ */ jsxs(Fragment, { children: [
-        /* @__PURE__ */ jsx(Text, { color: "gray", children: "  " }),
-        /* @__PURE__ */ jsx(Text, { color: "white", children: name })
-      ] }) }, i)),
-      availableModels.length > 12 && /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsxs(Text, { color: "gray", italic: true, children: [
-        "... and ",
-        availableModels.length - 12,
-        " more"
-      ] }) })
+      /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "blue", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
+        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "blue", children: /* @__PURE__ */ jsxs(Text, { color: "white", bold: true, children: [
+          "Files (",
+          stats.modifiedFiles.length,
+          ")"
+        ] }) }),
+        stats.modifiedFiles.length === 0 ? /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsx(Text, { color: "gray", italic: true, children: "No files modified" }) }) : stats.modifiedFiles.slice(-4).reverse().map((file, i) => /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "+ " }),
+          /* @__PURE__ */ jsx(Text, { color: "white", children: file.path.split("/").pop() }),
+          /* @__PURE__ */ jsxs(Text, { color: "gray", children: [
+            " (",
+            formatBytes(file.size),
+            ")"
+          ] })
+        ] }, i))
+      ] }),
+      showModelSelector && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", borderStyle: "single", borderColor: "cyan", children: [
+        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, backgroundColor: "cyan", children: [
+          /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Select Model (\u2191\u2193 Enter) " }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: "| Esc Cancel" })
+        ] }),
+        availableModels.length === 0 ? /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          /* @__PURE__ */ jsx(Spinner, { type: "dots" }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: " Loading..." })
+        ] }) : availableModels.slice(0, 10).map((name, i) => /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: i === modelSelectorIndex ? /* @__PURE__ */ jsxs(Fragment, { children: [
+          /* @__PURE__ */ jsx(Text, { color: "cyan", bold: true, children: "\u276F " }),
+          /* @__PURE__ */ jsx(Text, { color: "white", bold: true, children: name })
+        ] }) : /* @__PURE__ */ jsxs(Fragment, { children: [
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: "  " }),
+          /* @__PURE__ */ jsx(Text, { color: "white", children: name })
+        ] }) }, i))
+      ] })
     ] })
   ] });
 };

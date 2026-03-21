@@ -8,6 +8,16 @@ export interface ChatResult {
   evalTokens: number;
 }
 
+export interface ChatResponse {
+  message: {
+    content: string;
+    role: string;
+    tool_calls?: any[];
+  };
+  prompt_eval_count?: number;
+  eval_count?: number;
+}
+
 export interface StreamChunk {
   content: string;
   thinking: string;
@@ -114,7 +124,7 @@ export class OllamaService {
           fullResponse += msg.content;
         }
 
-        totalPromptTokens += response.prompt_eval_count || 0;
+        totalPromptTokens = response.prompt_eval_count || 0;
         totalEvalTokens += response.eval_count || 0;
 
         const toolCalls = msg.tool_calls;
