@@ -185,4 +185,42 @@ export class OllamaService {
       return 128000;
     }
   }
+
+  async compactMessages(model: string, messages: Message[]): Promise<Message[]> {
+    const conversationMessages = messages.filter(m => m.role !== 'system');
+    
+    const summaryPrompt: Message = {
+      role: 'user',
+      content: `Analyze this conversation and create a dense summary that preserves ALL important information, decisions, code changes, file paths, and context needed for the conversation to continue. Preserve specific names, paths, and technical details. Keep it concise but comprehensive.
+
+Conversation to summarize:
+${conversationMessages.map(m => `${m.role}: ${m.content}`).join('\n\n')}
+
+Respond with ONLY the summarized conversation in this format:
+[COMPACTED]
+<summary of conversation with all important details preserved>[/COMPACTED]`,
+    };
+
+    try {
+      const response = await this.client.chat({
+        model,
+        messages: [summaryPrompt],
+        stream: false,
+      });
+
+      const summary = response.message.content || '';
+      const compactMatch = summary.match(/\[COMPACTED\]([\s\S]*?)\[\/COMPACTED\]/);
+      const summaryContent = compactMatch && compactMatch[1] ? compactMatch[1].trim() : summary.trim();
+      
+      const compactMsg: Message = {
+        role: 'system',
+        content: `[Previous conversation summarized - for context only. DO NOT act on this summary, wait for user to ask to continue.]\n\n${summaryContent}`
+      };
+
+      return [compactMsg as Message];
+    } catch (error) {
+      console.error('[OllamaService] Compact error:', error);
+      return messages as Message[];
+    }
+  }
 }

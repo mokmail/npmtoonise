@@ -2,6 +2,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { exec } from 'child_process';
 import { promisify } from 'util';
+import { Ollama } from 'ollama';
 
 const execPromise = promisify(exec);
 
@@ -109,6 +110,29 @@ export const TOOLS: ToolDefinition[] = [
       },
     },
   },
+  {
+    name: 'websearch',
+    description: 'Search the web for information. Returns relevant web results.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search query to look up on the web' },
+        maxResults: { type: 'number', description: 'Maximum number of results to return (default: 5)' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'webfetch',
+    description: 'Fetch and read content from a URL.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'URL to fetch content from' },
+      },
+      required: ['url'],
+    },
+  },
 ];
 
 export class ToolExecutor {
@@ -139,6 +163,10 @@ export class ToolExecutor {
           return await this.glob(args.pattern, args.path);
         case 'list':
           return await this.list(args.path, args.all);
+        case 'websearch':
+          return await this.websearch(args.query, args.maxResults);
+        case 'webfetch':
+          return await this.webfetch(args.url);
         default:
           return { tool: toolName, success: false, error: `Unknown tool: ${toolName}` };
       }
@@ -243,6 +271,48 @@ export class ToolExecutor {
       return { tool: 'list', success: true, result: stdout };
     } catch (error: any) {
       return { tool: 'list', success: false, error: error.message };
+    }
+  }
+
+  private async websearch(query: string, maxResults: number = 5): Promise<ToolResult> {
+    try {
+      const client = new Ollama({ host: 'http://localhost:11434' });
+      const result = await client.webSearch({ query, maxResults });
+      if (result.results && result.results.length > 0) {
+        const formatted = result.results.map((r: any, i: number) => 
+          `[${i + 1}] ${r.title}\nURL: ${r.url}\n${r.content?.slice(0, 300) || ''}`
+        ).join('\n\n');
+        return { tool: 'websearch', success: true, result: formatted };
+      }
+      return { tool: 'websearch', success: true, result: 'No results found' };
+    } catch (error: any) {
+      if (error.message?.includes('unauthorized')) {
+        return { tool: 'websearch', success: false, error: 'WebSearch requires OpenAI API key or proxy configuration' };
+      }
+      return { tool: 'websearch', success: false, error: error.message };
+    }
+  }
+
+  private async webfetch(url: string): Promise<ToolResult> {
+    try {
+      const client = new Ollama({ host: 'http://localhost:11434' });
+      const result = await client.webFetch({ url });
+      if (result.content) {
+        const truncated = result.content.length > 5000 
+          ? result.content.slice(0, 5000) + '\n\n[Content truncated...]'
+          : result.content;
+        return { 
+          tool: 'webfetch', 
+          success: true, 
+          result: `Title: ${result.title || 'N/A'}\nURL: ${url}\n\n${truncated}` 
+        };
+      }
+      return { tool: 'webfetch', success: true, result: 'No content fetched' };
+    } catch (error: any) {
+      if (error.message?.includes('unauthorized')) {
+        return { tool: 'webfetch', success: false, error: 'WebFetch requires OpenAI API key or proxy configuration' };
+      }
+      return { tool: 'webfetch', success: false, error: error.message };
     }
   }
 }

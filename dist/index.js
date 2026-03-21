@@ -19,6 +19,7 @@ import fs from "fs/promises";
 import path from "path";
 import { exec } from "child_process";
 import { promisify } from "util";
+import { Ollama } from "ollama";
 function formatToolsForPrompt() {
   return TOOLS.map((t) => {
     const props = Object.entries(t.inputSchema.properties).map(([name, info]) => `    - ${name}: ${info.description}`).join("\n");
@@ -119,6 +120,29 @@ var init_ToolRegistry = __esm({
             all: { type: "boolean", description: "Show hidden files" }
           }
         }
+      },
+      {
+        name: "websearch",
+        description: "Search the web for information. Returns relevant web results.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Search query to look up on the web" },
+            maxResults: { type: "number", description: "Maximum number of results to return (default: 5)" }
+          },
+          required: ["query"]
+        }
+      },
+      {
+        name: "webfetch",
+        description: "Fetch and read content from a URL.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            url: { type: "string", description: "URL to fetch content from" }
+          },
+          required: ["url"]
+        }
       }
     ];
     ToolExecutor = class {
@@ -146,6 +170,10 @@ var init_ToolRegistry = __esm({
               return await this.glob(args.pattern, args.path);
             case "list":
               return await this.list(args.path, args.all);
+            case "websearch":
+              return await this.websearch(args.query, args.maxResults);
+            case "webfetch":
+              return await this.webfetch(args.url);
             default:
               return { tool: toolName, success: false, error: `Unknown tool: ${toolName}` };
           }
@@ -238,6 +266,49 @@ ${stderr}`;
           return { tool: "list", success: false, error: error.message };
         }
       }
+      async websearch(query, maxResults = 5) {
+        try {
+          const client = new Ollama({ host: "http://localhost:11434" });
+          const result = await client.webSearch({ query, maxResults });
+          if (result.results && result.results.length > 0) {
+            const formatted = result.results.map(
+              (r, i) => `[${i + 1}] ${r.title}
+URL: ${r.url}
+${r.content?.slice(0, 300) || ""}`
+            ).join("\n\n");
+            return { tool: "websearch", success: true, result: formatted };
+          }
+          return { tool: "websearch", success: true, result: "No results found" };
+        } catch (error) {
+          if (error.message?.includes("unauthorized")) {
+            return { tool: "websearch", success: false, error: "WebSearch requires OpenAI API key or proxy configuration" };
+          }
+          return { tool: "websearch", success: false, error: error.message };
+        }
+      }
+      async webfetch(url) {
+        try {
+          const client = new Ollama({ host: "http://localhost:11434" });
+          const result = await client.webFetch({ url });
+          if (result.content) {
+            const truncated = result.content.length > 5e3 ? result.content.slice(0, 5e3) + "\n\n[Content truncated...]" : result.content;
+            return {
+              tool: "webfetch",
+              success: true,
+              result: `Title: ${result.title || "N/A"}
+URL: ${url}
+
+${truncated}`
+            };
+          }
+          return { tool: "webfetch", success: true, result: "No content fetched" };
+        } catch (error) {
+          if (error.message?.includes("unauthorized")) {
+            return { tool: "webfetch", success: false, error: "WebFetch requires OpenAI API key or proxy configuration" };
+          }
+          return { tool: "webfetch", success: false, error: error.message };
+        }
+      }
     };
   }
 });
@@ -255,11 +326,11 @@ import Spinner from "ink-spinner";
 
 // src/services/OllamaService.ts
 init_ToolRegistry();
-import { Ollama } from "ollama";
+import { Ollama as Ollama2 } from "ollama";
 var OllamaService = class {
   client;
   constructor(host = "http://localhost:11434") {
-    this.client = new Ollama({ host });
+    this.client = new Ollama2({ host });
   }
   async *streamChat(model, messages, tools = TOOLS) {
     const toolDefs = tools.map((t) => ({
@@ -394,6 +465,40 @@ var OllamaService = class {
       return 128e3;
     }
   }
+  async compactMessages(model, messages) {
+    const conversationMessages = messages.filter((m) => m.role !== "system");
+    const summaryPrompt = {
+      role: "user",
+      content: `Analyze this conversation and create a dense summary that preserves ALL important information, decisions, code changes, file paths, and context needed for the conversation to continue. Preserve specific names, paths, and technical details. Keep it concise but comprehensive.
+
+Conversation to summarize:
+${conversationMessages.map((m) => `${m.role}: ${m.content}`).join("\n\n")}
+
+Respond with ONLY the summarized conversation in this format:
+[COMPACTED]
+<summary of conversation with all important details preserved>[/COMPACTED]`
+    };
+    try {
+      const response = await this.client.chat({
+        model,
+        messages: [summaryPrompt],
+        stream: false
+      });
+      const summary = response.message.content || "";
+      const compactMatch = summary.match(/\[COMPACTED\]([\s\S]*?)\[\/COMPACTED\]/);
+      const summaryContent = compactMatch && compactMatch[1] ? compactMatch[1].trim() : summary.trim();
+      const compactMsg = {
+        role: "system",
+        content: `[Previous conversation summarized - for context only. DO NOT act on this summary, wait for user to ask to continue.]
+
+${summaryContent}`
+      };
+      return [compactMsg];
+    } catch (error) {
+      console.error("[OllamaService] Compact error:", error);
+      return messages;
+    }
+  }
 };
 
 // src/services/AgentService.ts
@@ -404,12 +509,14 @@ var toolsList = [
   "bash(command, timeout?) - Execute shell command. command required, timeout in ms optional.",
   "grep(pattern, path?, include?) - Search files with regex. pattern required, path/include optional.",
   "glob(pattern, path?) - Find files by glob pattern. pattern required, path optional.",
-  "list(path?, all?) - List directory contents. path optional, all shows hidden files."
+  "list(path?, all?) - List directory contents. path optional, all shows hidden files.",
+  "websearch(query, maxResults?) - Search the web for information. query required.",
+  "webfetch(url) - Fetch content from a URL. url required."
 ].join("\n");
 var toolsPrompt = `AVAILABLE TOOLS:
 ${toolsList}
 
-Use these tools to read, write, edit files and execute commands.`;
+Use these tools to read, write, edit files, execute commands, and search the web.`;
 var AGENTS = {
   build: {
     id: "build",
@@ -432,6 +539,8 @@ USAGE:
 - Use "grep" to search for code patterns.
 - Use "glob" to find files by pattern.
 - Use "list" to explore directory structure.
+- Use "websearch" to look up documentation or find solutions.
+- Use "webfetch" to read content from URLs.
 
 STYLE:
 - Be direct and actionable.
@@ -597,6 +706,8 @@ var App = () => {
   const config = useMemo(() => new ConfigService(), []);
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState([]);
+  const [commandHistory, setCommandHistory] = useState([]);
+  const [historyIndex, setHistoryIndex] = useState(-1);
   const [agentKey, setAgentKey] = useState("build");
   const [model, setModel] = useState(config.model);
   const [contextWindow, setContextWindow] = useState(CONTEXT_WINDOW);
@@ -619,6 +730,7 @@ var App = () => {
   const [currentThinking, setCurrentThinking] = useState("");
   const [currentContent, setCurrentContent] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
+  const [showCommandList, setShowCommandList] = useState(false);
   const toolExecutor = useMemo(() => new ToolExecutor(), []);
   const ollama = useMemo(() => new OllamaService(config.host), [config.host]);
   const agent = useMemo(() => AGENTS[agentKey] || AGENTS["build"] || { name: "Unknown", color: "white", systemPrompt: "" }, [agentKey]);
@@ -691,6 +803,26 @@ var App = () => {
       setShowModelSelector(false);
     }
   });
+  useInput((input2, key) => {
+    if (showModelSelector) return;
+    if (key.upArrow) {
+      if (commandHistory.length === 0) return;
+      const newIndex = historyIndex < commandHistory.length - 1 ? historyIndex + 1 : historyIndex;
+      setHistoryIndex(newIndex);
+      setInput(commandHistory[commandHistory.length - 1 - newIndex] || "");
+    } else if (key.downArrow) {
+      if (historyIndex <= 0) {
+        setHistoryIndex(-1);
+        setInput("");
+        return;
+      }
+      const newIndex = historyIndex - 1;
+      setHistoryIndex(newIndex);
+      setInput(commandHistory[commandHistory.length - 1 - newIndex] || "");
+    } else if (key.escape) {
+      setShowCommandList(false);
+    }
+  });
   useEffect(() => {
     config.model = model;
   }, [model, config]);
@@ -745,9 +877,12 @@ ${tree}`;
   }, [toolExecutor, trackModifiedFile, addInsight]);
   const handleSubmit = async (value) => {
     if (!value) return;
+    setCommandHistory((prev) => [...prev, value]);
+    setHistoryIndex(-1);
     if (value.startsWith("/")) {
       handleCommand(value);
       setInput("");
+      setShowCommandList(false);
       return;
     }
     if (stats.isThinking) {
@@ -886,7 +1021,6 @@ ${dirContext}`
           content: `Completed ${toolsUsedTotal} tool call(s).`
         }]);
       }
-      processQueue();
     } catch (error) {
       setIsStreaming(false);
       setCurrentThinking("");
@@ -894,23 +1028,25 @@ ${dirContext}`
       setStats((prev) => ({ ...prev, isThinking: false }));
       updateStep(stepId, "error", error.message);
       addInsight("error", error.message);
-      processQueue();
     }
   };
   const processQueue = useCallback(() => {
-    if (queuedMessages.length === 0) {
+    return;
+  }, []);
+  useEffect(() => {
+    if (!stats.isThinking && queuedMessages.length > 0 && !isProcessingQueue) {
+      const [next, ...rest] = queuedMessages;
+      if (next) {
+        setQueuedMessages(rest);
+        setIsProcessingQueue(true);
+        setTimeout(() => {
+          handleSubmit(next);
+        }, 100);
+      }
+    } else if (!stats.isThinking && queuedMessages.length === 0) {
       setIsProcessingQueue(false);
-      return;
     }
-    const [next, ...rest] = queuedMessages;
-    setQueuedMessages(rest);
-    setIsProcessingQueue(true);
-    if (next) {
-      setTimeout(() => {
-        handleSubmit(next);
-      }, 100);
-    }
-  }, [queuedMessages]);
+  }, [stats.isThinking, queuedMessages, isProcessingQueue]);
   const handleCommand = (cmd) => {
     const [name, arg] = cmd.split(" ");
     switch (name) {
@@ -927,6 +1063,8 @@ ${dirContext}`
         setMessages([]);
         setQueuedMessages([]);
         setIsProcessingQueue(false);
+        setCommandHistory([]);
+        setHistoryIndex(-1);
         setStats({
           currentJob: null,
           isThinking: false,
@@ -939,6 +1077,26 @@ ${dirContext}`
           insights: []
         });
         config.clearHistory();
+        break;
+      case "/new":
+        setMessages([]);
+        setQueuedMessages([]);
+        setIsProcessingQueue(false);
+        setCommandHistory([]);
+        setHistoryIndex(-1);
+        setStats({
+          currentJob: null,
+          isThinking: false,
+          toolsUsed: 0,
+          promptTokens: 0,
+          evalTokens: 0,
+          maxPromptTokens: 0,
+          modifiedFiles: [],
+          steps: [],
+          insights: []
+        });
+        config.clearHistory();
+        addInsight("info", "New session started");
         break;
       case "/exit":
       case "/quit":
@@ -965,6 +1123,23 @@ ${dirContext}`
           setMessages((prev) => [...prev, { role: "system", content: `Switched to host: ${arg}` }]);
           addInsight("info", `Host: ${arg}`);
         }
+        break;
+      case "/compact":
+        if (messages.length <= 2) {
+          setMessages((prev) => [...prev, { role: "system", content: "Not enough history to compact" }]);
+          break;
+        }
+        setMessages((prev) => [...prev, { role: "system", content: "Compacting conversation..." }]);
+        ollama.compactMessages(model, messages).then((compacted) => {
+          const beforeCount = messages.filter((m) => m.role !== "system").length;
+          const compactedTyped = compacted;
+          const afterCount = compactedTyped.filter((m) => m.role !== "system").length;
+          setMessages(compactedTyped);
+          setStats((prev) => ({ ...prev, promptTokens: 0, maxPromptTokens: 0 }));
+          addInsight("info", `Compacted ${beforeCount} \u2192 ${afterCount} messages`);
+        }).catch((err) => {
+          setMessages((prev) => [...prev, { role: "system", content: `Compact failed: ${err.message}` }]);
+        });
         break;
       default:
         setMessages((prev) => [...prev, { role: "system", content: `Unknown command: ${name}` }]);
@@ -1135,12 +1310,52 @@ ${dirContext}`
           TextInput,
           {
             value: input,
-            onChange: setInput,
-            onSubmit: handleSubmit,
+            onChange: (val) => {
+              setInput(val);
+              setShowCommandList(val === "/");
+            },
+            onSubmit: (val) => {
+              setShowCommandList(false);
+              handleSubmit(val);
+            },
             placeholder: "Ask the agent..."
           }
         )
-      ] }) })
+      ] }) }),
+      showCommandList && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", borderStyle: "single", borderColor: "gray", marginTop: 1, children: [
+        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "gray", children: /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Commands" }) }),
+        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/agent" }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: " [name] - Switch agent " }),
+          /* @__PURE__ */ jsx(Text, { color: "white", children: Object.keys(AGENTS).join(", ") })
+        ] }),
+        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/clear" }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Clear chat history" })
+        ] }),
+        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/compact" }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Summarize & save tokens" })
+        ] }),
+        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/new" }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Start new session" })
+        ] }),
+        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/model" }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: " [name] - Switch model (" }),
+          /* @__PURE__ */ jsx(Text, { color: "white", children: "/model list" }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: " to show)" })
+        ] }),
+        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/host" }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: " [url] - Change Ollama host" })
+        ] }),
+        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
+          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "/exit" }),
+          /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Exit application" })
+        ] })
+      ] })
     ] }),
     showModelSelector && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", width: 55, borderStyle: "single", borderColor: "cyan", backgroundColor: "black", children: [
       /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, backgroundColor: "cyan", children: [

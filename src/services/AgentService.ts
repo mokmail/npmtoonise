@@ -13,9 +13,11 @@ const toolsList = [
   'grep(pattern, path?, include?) - Search files with regex. pattern required, path/include optional.',
   'glob(pattern, path?) - Find files by glob pattern. pattern required, path optional.',
   'list(path?, all?) - List directory contents. path optional, all shows hidden files.',
+  'websearch(query, maxResults?) - Search the web for information. query required.',
+  'webfetch(url) - Fetch content from a URL. url required.',
 ].join('\n');
 
-const toolsPrompt = `AVAILABLE TOOLS:\n${toolsList}\n\nUse these tools to read, write, edit files and execute commands.`;
+const toolsPrompt = `AVAILABLE TOOLS:\n${toolsList}\n\nUse these tools to read, write, edit files, execute commands, and search the web.`;
 
 export const AGENTS: Record<string, AgentConfig> = {
   build: {
@@ -39,6 +41,8 @@ USAGE:
 - Use "grep" to search for code patterns.
 - Use "glob" to find files by pattern.
 - Use "list" to explore directory structure.
+- Use "websearch" to look up documentation or find solutions.
+- Use "webfetch" to read content from URLs.
 
 STYLE:
 - Be direct and actionable.

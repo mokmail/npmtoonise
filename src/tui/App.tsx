@@ -54,6 +54,8 @@ export const App = () => {
   const config = useMemo(() => new ConfigService(), []);
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<Message[]>([]);
+  const [commandHistory, setCommandHistory] = useState<string[]>([]);
+  const [historyIndex, setHistoryIndex] = useState(-1);
   const [agentKey, setAgentKey] = useState('build');
   const [model, setModel] = useState(config.model);
   const [contextWindow, setContextWindow] = useState(CONTEXT_WINDOW);
@@ -76,6 +78,7 @@ export const App = () => {
   const [currentThinking, setCurrentThinking] = useState('');
   const [currentContent, setCurrentContent] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
+  const [showCommandList, setShowCommandList] = useState(false);
   const toolExecutor = useMemo(() => new ToolExecutor(), []);
 
   const ollama = useMemo(() => new OllamaService(config.host), [config.host]);
@@ -161,6 +164,29 @@ export const App = () => {
     }
   });
 
+  // Handle command history navigation with up/down arrows
+  useInput((input, key) => {
+    if (showModelSelector) return;
+
+    if (key.upArrow) {
+      if (commandHistory.length === 0) return;
+      const newIndex = historyIndex < commandHistory.length - 1 ? historyIndex + 1 : historyIndex;
+      setHistoryIndex(newIndex);
+      setInput(commandHistory[commandHistory.length - 1 - newIndex] || '');
+    } else if (key.downArrow) {
+      if (historyIndex <= 0) {
+        setHistoryIndex(-1);
+        setInput('');
+        return;
+      }
+      const newIndex = historyIndex - 1;
+      setHistoryIndex(newIndex);
+      setInput(commandHistory[commandHistory.length - 1 - newIndex] || '');
+    } else if (key.escape) {
+      setShowCommandList(false);
+    }
+  });
+
   useEffect(() => {
     config.model = model;
   }, [model, config]);
@@ -216,9 +242,13 @@ export const App = () => {
   const handleSubmit = async (value: string) => {
     if (!value) return;
 
+    setCommandHistory(prev => [...prev, value]);
+    setHistoryIndex(-1);
+
     if (value.startsWith('/')) {
       handleCommand(value);
       setInput('');
+      setShowCommandList(false);
       return;
     }
 
@@ -388,9 +418,7 @@ export const App = () => {
           content: `Completed ${toolsUsedTotal} tool call(s).` 
         }]);
       }
-
-      // Process next queued message
-      processQueue();
+      // Queue processing is handled by useEffect when isThinking becomes false
     } catch (error: any) {
       setIsStreaming(false);
       setCurrentThinking('');
@@ -398,29 +426,30 @@ export const App = () => {
       setStats(prev => ({ ...prev, isThinking: false }));
       updateStep(stepId, 'error', error.message);
       addInsight('error', error.message);
-
-      // Process next queued message even on error
-      processQueue();
+      // Queue processing is handled by useEffect when isThinking becomes false
     }
   };
 
   const processQueue = useCallback(() => {
-    if (queuedMessages.length === 0) {
+    // This is now handled by the useEffect below
+    return;
+  }, []);
+
+  // Process queue when thinking completes
+  useEffect(() => {
+    if (!stats.isThinking && queuedMessages.length > 0 && !isProcessingQueue) {
+      const [next, ...rest] = queuedMessages;
+      if (next) {
+        setQueuedMessages(rest);
+        setIsProcessingQueue(true);
+        setTimeout(() => {
+          handleSubmit(next);
+        }, 100);
+      }
+    } else if (!stats.isThinking && queuedMessages.length === 0) {
       setIsProcessingQueue(false);
-      return;
     }
-
-    const [next, ...rest] = queuedMessages;
-    setQueuedMessages(rest);
-    setIsProcessingQueue(true);
-
-    // Small delay to let UI update
-    if (next) {
-      setTimeout(() => {
-        handleSubmit(next);
-      }, 100);
-    }
-  }, [queuedMessages]);
+  }, [stats.isThinking, queuedMessages, isProcessingQueue]);
 
   const handleCommand = (cmd: string) => {
     const [name, arg] = cmd.split(' ');
@@ -438,6 +467,8 @@ export const App = () => {
         setMessages([]);
         setQueuedMessages([]);
         setIsProcessingQueue(false);
+        setCommandHistory([]);
+        setHistoryIndex(-1);
         setStats({
           currentJob: null,
           isThinking: false,
@@ -450,6 +481,26 @@ export const App = () => {
           insights: [],
         });
         config.clearHistory();
+        break;
+      case '/new':
+        setMessages([]);
+        setQueuedMessages([]);
+        setIsProcessingQueue(false);
+        setCommandHistory([]);
+        setHistoryIndex(-1);
+        setStats({
+          currentJob: null,
+          isThinking: false,
+          toolsUsed: 0,
+          promptTokens: 0,
+          evalTokens: 0,
+          maxPromptTokens: 0,
+          modifiedFiles: [],
+          steps: [],
+          insights: [],
+        });
+        config.clearHistory();
+        addInsight('info', 'New session started');
         break;
       case '/exit':
       case '/quit':
@@ -477,6 +528,23 @@ export const App = () => {
           setMessages(prev => [...prev, { role: 'system', content: `Switched to host: ${arg}` }]);
           addInsight('info', `Host: ${arg}`);
         }
+        break;
+      case '/compact':
+        if (messages.length <= 2) {
+          setMessages(prev => [...prev, { role: 'system', content: 'Not enough history to compact' }]);
+          break;
+        }
+        setMessages(prev => [...prev, { role: 'system', content: 'Compacting conversation...' }]);
+        ollama.compactMessages(model, messages).then((compacted) => {
+          const beforeCount = messages.filter(m => m.role !== 'system').length;
+          const compactedTyped = compacted as Message[];
+          const afterCount = compactedTyped.filter(m => m.role !== 'system').length;
+          setMessages(compactedTyped);
+          setStats(prev => ({ ...prev, promptTokens: 0, maxPromptTokens: 0 }));
+          addInsight('info', `Compacted ${beforeCount} → ${afterCount} messages`);
+        }).catch((err: Error) => {
+          setMessages(prev => [...prev, { role: 'system', content: `Compact failed: ${err.message}` }]);
+        });
         break;
       default:
         setMessages(prev => [...prev, { role: 'system', content: `Unknown command: ${name}` }]);
@@ -701,12 +769,57 @@ export const App = () => {
             <Text color="cyan" bold>❯ </Text>
             <TextInput
               value={input}
-              onChange={setInput}
-              onSubmit={handleSubmit}
+              onChange={(val) => {
+                setInput(val);
+                setShowCommandList(val === '/');
+              }}
+              onSubmit={(val) => {
+                setShowCommandList(false);
+                handleSubmit(val);
+              }}
               placeholder="Ask the agent..."
             />
           </Box>
         </Box>
+
+        {showCommandList && (
+          <Box flexDirection="column" borderStyle="single" borderColor="gray" marginTop={1}>
+            <Box paddingX={1} paddingY={0} backgroundColor="gray">
+              <Text color="black" bold>Commands</Text>
+            </Box>
+            <Box paddingX={1} paddingY={0}>
+              <Text color="cyan">/agent</Text>
+              <Text color="gray"> [name] - Switch agent </Text>
+              <Text color="white">{Object.keys(AGENTS).join(', ')}</Text>
+            </Box>
+            <Box paddingX={1} paddingY={0}>
+              <Text color="cyan">/clear</Text>
+              <Text color="gray"> - Clear chat history</Text>
+            </Box>
+            <Box paddingX={1} paddingY={0}>
+              <Text color="cyan">/compact</Text>
+              <Text color="gray"> - Summarize &amp; save tokens</Text>
+            </Box>
+            <Box paddingX={1} paddingY={0}>
+              <Text color="cyan">/new</Text>
+              <Text color="gray"> - Start new session</Text>
+            </Box>
+            <Box paddingX={1} paddingY={0}>
+              <Text color="cyan">/model</Text>
+              <Text color="gray"> [name] - Switch model (</Text>
+              <Text color="white">/model list</Text>
+              <Text color="gray"> to show)</Text>
+            </Box>
+            <Box paddingX={1} paddingY={0}>
+              <Text color="cyan">/host</Text>
+              <Text color="gray"> [url] - Change Ollama host</Text>
+            </Box>
+            <Box paddingX={1} paddingY={0}>
+              <Text color="cyan">/exit</Text>
+              <Text color="gray"> - Exit application</Text>
+            </Box>
+          </Box>
+        )}
       </Box>
 
       {showModelSelector && (
