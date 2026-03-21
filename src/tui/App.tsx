@@ -122,7 +122,7 @@ export const App = () => {
   }, []);
 
   const addStep = useCallback((description: string): number => {
-    const id = Date.now();
+    const id = Date.now() + Math.floor(Math.random() * 1000);
     setStats(prev => ({
       ...prev,
       steps: [...prev.steps.slice(-9), { id, description, status: 'running' }],
@@ -191,12 +191,13 @@ export const App = () => {
       
       const steps: PlanStep[] = [];
       const lines = planText.split('\n').filter((l: string) => /^\d+\./.test(l.trim()));
+      const baseId = Date.now();
       
       for (const line of lines) {
         const match = line.match(/^\d+\.\s*(.+)/);
         if (match && match[1]) {
           steps.push({
-            id: Date.now() + steps.length,
+            id: baseId + steps.length + 1,
             description: match[1].trim().slice(0, 60),
             status: 'pending',
           });
@@ -208,7 +209,7 @@ export const App = () => {
         const mermaidMatch = planText.match(/```mermaid([\s\S]*?)```/);
         if (mermaidMatch && mermaidMatch[1]) {
           const mermaidContent = mermaidMatch[1].trim();
-          const timestamp = Date.now();
+          const timestamp = baseId;
           const filename = "architecture-" + timestamp + ".mmd";
           
           const fileContent = "%% Architecture Plan - " + new Date().toISOString().split('T')[0] + "\n%% Request: " + userPrompt.slice(0, 100) + "\n\n" + mermaidContent;
@@ -241,7 +242,7 @@ export const App = () => {
       return steps.slice(0, 10);
     } catch (error) {
       return [{
-        id: Date.now(),
+        id: Date.now() + Math.floor(Math.random() * 1000),
         description: 'Process request',
         status: 'pending',
       }];
@@ -861,8 +862,8 @@ export const App = () => {
               <Text color="gray" italic>No insights yet</Text>
             </Box>
           ) : (
-            stats.insights.slice(-4).reverse().map((insight, i) => (
-              <Box key={i} paddingX={1} paddingY={0}>
+            stats.insights.slice(-4).reverse().map((insight) => (
+              <Box key={insight.timestamp.getTime()} paddingX={1} paddingY={0}>
                 {insight.type === 'success' && <Text color="green">● </Text>}
                 {insight.type === 'warning' && <Text color="yellow">● </Text>}
                 {insight.type === 'error' && <Text color="red">● </Text>}
@@ -1101,8 +1102,8 @@ export const App = () => {
               <Text color="gray" italic>No files modified</Text>
             </Box>
           ) : (
-            stats.modifiedFiles.slice(-4).reverse().map((file, i) => (
-              <Box key={i} paddingX={1} paddingY={0}>
+            stats.modifiedFiles.slice(-4).reverse().map((file) => (
+              <Box key={file.path + file.timestamp.getTime()} paddingX={1} paddingY={0}>
                 <Text color="cyan">+ </Text>
                 <Text color="white">{file.path.split('/').pop()}</Text>
                 <Text color="gray"> ({formatBytes(file.size)})</Text>
