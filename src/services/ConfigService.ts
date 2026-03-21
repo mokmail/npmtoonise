@@ -3,7 +3,13 @@ import Conf from 'conf';
 interface ConfigSchema {
   model: string;
   host: string;
-  history: Array<{ role: string; content: string }>;
+  history: Array<{ 
+    role: string; 
+    content: string; 
+    tool_calls?: any[]; 
+    tool_call_id?: string;
+    diff?: string;
+  }>;
 }
 
 const schema: any = {
@@ -23,6 +29,9 @@ const schema: any = {
       properties: {
         role: { type: 'string' },
         content: { type: 'string' },
+        tool_calls: { type: 'array' },
+        tool_call_id: { type: 'string' },
+        diff: { type: 'string' },
       },
     },
   },

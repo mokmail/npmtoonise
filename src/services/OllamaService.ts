@@ -34,6 +34,25 @@ export class OllamaService {
     this.client = new Ollama({ host });
   }
 
+  private sanitizeMessages(messages: Message[]): Message[] {
+    return messages.map(m => {
+      const sanitized: any = {
+        role: m.role,
+        content: m.content,
+      };
+      if (m.tool_calls) {
+        sanitized.tool_calls = m.tool_calls;
+      }
+      if (m.thinking) {
+        sanitized.thinking = m.thinking;
+      }
+      if ((m as any).tool_call_id) {
+        sanitized.tool_call_id = (m as any).tool_call_id;
+      }
+      return sanitized as Message;
+    });
+  }
+
   async *streamChat(
     model: string,
     messages: Message[],
@@ -50,10 +69,10 @@ export class OllamaService {
 
     const response = await this.client.chat({
       model,
-      messages,
+      messages: this.sanitizeMessages(messages),
       stream: true,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      tools: toolDefs as any,
+      tools: toolDefs.length > 0 ? toolDefs as any : undefined,
     });
 
     let finalChunk: any = null;
@@ -112,10 +131,10 @@ export class OllamaService {
       try {
         const response = await this.client.chat({
           model,
-          messages: chatMessages,
+          messages: this.sanitizeMessages(chatMessages),
           stream: false,
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          tools: toolDefs as any,
+          tools: toolDefs.length > 0 ? toolDefs as any : undefined,
         });
 
         const msg = response.message;
@@ -140,8 +159,9 @@ export class OllamaService {
 
         for (const toolCall of toolCalls) {
           toolsUsed++;
-          const toolName = toolCall.function.name;
-          const args = toolCall.function.arguments || {};
+          const tc = toolCall as any;
+          const toolName = tc.function.name;
+          const args = tc.function.arguments || {};
 
           let toolResult: ToolResult;
           try {
@@ -155,7 +175,8 @@ export class OllamaService {
           chatMessages.push({
             role: 'tool',
             content: toolResult.success ? toolResult.result || '' : `Error: ${toolResult.error}`,
-          });
+            tool_call_id: tc.id || `call_${Date.now()}_${toolsUsed}`,
+          } as any);
         }
       } catch (error: any) {
         console.error('[OllamaService] Error:', error.message);

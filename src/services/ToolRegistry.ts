@@ -1,10 +1,16 @@
 import fs from 'fs/promises';
+import { readFileSync } from 'fs';
 import path from 'path';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import { Ollama } from 'ollama';
+import { PDFParse } from 'pdf-parse';
+import mammoth from 'mammoth';
+import ExcelJS from 'exceljs';
 
 const execPromise = promisify(exec);
+
+import { createTwoFilesPatch } from 'diff';
 
 export interface ToolDefinition {
   name: string;
@@ -21,18 +27,19 @@ export interface ToolResult {
   success: boolean;
   result?: string;
   error?: string;
+  diff?: string;
 }
 
 export const TOOLS: ToolDefinition[] = [
   {
     name: 'read',
-    description: 'Read file contents from the local filesystem. Supports line ranges for large files.',
+    description: 'Read file contents. Supports text files, PDF (.pdf), Word (.docx), and Excel (.xlsx).',
     inputSchema: {
       type: 'object',
       properties: {
         filePath: { type: 'string', description: 'Absolute path to the file to read' },
-        offset: { type: 'number', description: 'Line number to start reading from (1-indexed)', minimum: 1 },
-        limit: { type: 'number', description: 'Maximum number of lines to read' },
+        offset: { type: 'number', description: 'Line number to start reading from (for text files)', minimum: 1 },
+        limit: { type: 'number', description: 'Maximum number of lines to read (for text files)' },
       },
       required: ['filePath'],
     },
@@ -204,8 +211,43 @@ export class ToolExecutor {
     }
   }
 
+  private async getDiff(filePath: string, oldContent: string, newContent: string): Promise<string> {
+    const fileName = path.basename(filePath);
+    return createTwoFilesPatch(fileName, fileName, oldContent, newContent, '', '', { context: 3 });
+  }
+
   private async read(filePath: string, offset?: number, limit?: number): Promise<ToolResult> {
     try {
+      const ext = path.extname(filePath).toLowerCase();
+
+      if (ext === '.pdf') {
+        const dataBuffer = readFileSync(filePath);
+        const parser = new PDFParse({ data: new Uint8Array(dataBuffer) });
+        const data = await parser.getText();
+        await parser.destroy();
+        return { tool: 'read', success: true, result: data.text };
+      }
+
+      if (ext === '.docx') {
+        const result = await mammoth.extractRawText({ path: filePath });
+        return { tool: 'read', success: true, result: result.value };
+      }
+
+      if (ext === '.xlsx') {
+        const workbook = new ExcelJS.Workbook();
+        await workbook.xlsx.readFile(filePath);
+        let content = '';
+        workbook.eachSheet((sheet, id) => {
+          content += `Sheet ${sheet.name}:\n`;
+          sheet.eachRow((row, rowNumber) => {
+            const values = Array.isArray(row.values) ? row.values.slice(1) : [];
+            content += `${rowNumber}: ${values.join(' | ')}\n`;
+          });
+          content += '\n';
+        });
+        return { tool: 'read', success: true, result: content };
+      }
+
       let content = await fs.readFile(filePath, 'utf8');
       const lines = content.split('\n');
       
@@ -226,11 +268,20 @@ export class ToolExecutor {
       const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(this.cwd, filePath);
       const dir = path.dirname(absolutePath);
       
+      let oldContent = '';
+      try {
+        oldContent = await fs.readFile(absolutePath, 'utf8');
+      } catch (e) {
+        // File might not exist
+      }
+
       await fs.mkdir(dir, { recursive: true });
       await fs.writeFile(absolutePath, content, 'utf8');
       
       const stats = await fs.stat(absolutePath);
-      return { tool: 'write', success: true, result: `Wrote ${absolutePath} (${stats.size} bytes)` };
+      const diff = await this.getDiff(absolutePath, oldContent, content);
+      
+      return { tool: 'write', success: true, result: `Wrote ${absolutePath} (${stats.size} bytes)`, diff };
     } catch (error: any) {
       return { tool: 'write', success: false, error: error.message };
     }
@@ -239,17 +290,19 @@ export class ToolExecutor {
   private async edit(filePath: string, oldString: string, newString: string, replaceAll: boolean = false): Promise<ToolResult> {
     try {
       const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(this.cwd, filePath);
-      const content = await fs.readFile(absolutePath, 'utf8');
+      const oldContent = await fs.readFile(absolutePath, 'utf8');
       
-      if (!content.includes(oldString)) {
+      if (!oldContent.includes(oldString)) {
         return { tool: 'edit', success: false, error: `oldString not found in file` };
       }
       
-      const newContent = replaceAll ? content.split(oldString).join(newString) : content.replace(oldString, newString);
+      const newContent = replaceAll ? oldContent.split(oldString).join(newString) : oldContent.replace(oldString, newString);
       await fs.writeFile(absolutePath, newContent, 'utf8');
       
       const stats = await fs.stat(absolutePath);
-      return { tool: 'edit', success: true, result: `Edited ${absolutePath} (${stats.size} bytes)` };
+      const diff = await this.getDiff(absolutePath, oldContent, newContent);
+      
+      return { tool: 'edit', success: true, result: `Edited ${absolutePath} (${stats.size} bytes)`, diff };
     } catch (error: any) {
       return { tool: 'edit', success: false, error: error.message };
     }
@@ -258,14 +311,24 @@ export class ToolExecutor {
   private async patch(filePath: string, patchContent: string): Promise<ToolResult> {
     try {
       const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(this.cwd, filePath);
+      
+      let oldContent = '';
+      try {
+        oldContent = await fs.readFile(absolutePath, 'utf8');
+      } catch (e) {}
+
       const patchFile = `${absolutePath}.patch`;
       await fs.writeFile(patchFile, patchContent, 'utf8');
       
       try {
         const { stdout, stderr } = await execPromise(`patch "${absolutePath}" "${patchFile}"`);
         await fs.unlink(patchFile);
+        
+        const newContent = await fs.readFile(absolutePath, 'utf8');
+        const diff = await this.getDiff(absolutePath, oldContent, newContent);
         const stats = await fs.stat(absolutePath);
-        return { tool: 'patch', success: true, result: (stdout || stderr || 'Patch applied') + ` (${stats.size} bytes)` };
+
+        return { tool: 'patch', success: true, result: (stdout || stderr || 'Patch applied') + ` (${stats.size} bytes)`, diff };
       } catch (err: any) {
         if (await fs.stat(patchFile).catch(() => null)) await fs.unlink(patchFile);
         return { tool: 'patch', success: false, error: err.stderr || err.message };

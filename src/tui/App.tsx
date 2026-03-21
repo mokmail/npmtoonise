@@ -14,6 +14,9 @@ const execPromise = promisify(exec);
 interface Message {
   role: 'user' | 'assistant' | 'system' | 'tool';
   content: string;
+  tool_calls?: any[];
+  tool_call_id?: string;
+  diff?: string | undefined;
 }
 
 interface ModifiedFile {
@@ -182,8 +185,9 @@ export const App = () => {
     };
 
     try {
-      const response = await ollama.chat(model, [planPrompt], TOOLS, 1);
-      const planText = (response as any).message?.content || '';
+      // Pass empty tools to avoid 500 errors in cloud proxies
+      const response = await ollama.chat(model, [planPrompt], [], 1);
+      const planText = (response as any).message || '';
       
       const steps: PlanStep[] = [];
       const lines = planText.split('\n').filter((l: string) => /^\d+\./.test(l.trim()));
@@ -309,15 +313,15 @@ export const App = () => {
 
   // Handle model selector navigation
   useInput((input, key) => {
-    if (!showModelSelector) return;
+    if (!showModelSelector || availableModels.length === 0) return;
 
     if (key.upArrow) {
       setModelSelectorIndex(prev => (prev > 0 ? prev - 1 : availableModels.length - 1));
     } else if (key.downArrow) {
       setModelSelectorIndex(prev => (prev < availableModels.length - 1 ? prev + 1 : 0));
     } else if (key.return) {
-      if (availableModels[modelSelectorIndex]) {
-        const selected = availableModels[modelSelectorIndex];
+      const selected = availableModels[modelSelectorIndex];
+      if (selected) {
         setModel(selected);
         setMessages(prev => [...prev, { role: 'system', content: `Switched to model: ${selected}` }]);
         addInsight('info', `Model: ${selected}`);
@@ -479,8 +483,6 @@ export const App = () => {
     }
 
     const userMsg: Message = { role: 'user', content: value };
-    const currentMessages = [...messages, userMsg];
-    setMessages(currentMessages);
     setInput('');
     setScrollOffset(0);
     setStats(prev => ({ ...prev, isThinking: true }));
@@ -493,7 +495,7 @@ export const App = () => {
     const stepId = addStep(`Processing: ${value.slice(0, 40)}...`);
 
     try {
-      // Generate plan first
+      // Generate plan first (without tools to avoid 500 errors)
       setIsPlanning(true);
       const plan = await generatePlan(value);
       if (abortRequested.current) throw new Error('Aborted by user');
@@ -507,13 +509,15 @@ export const App = () => {
         content: `${agent.systemPrompt}\n\n${dirContext}` 
       };
 
-      const chatMessages: Message[] = [systemMessage, ...currentMessages];
-      let fullResponse = '';
+      // Construct a clean message history for the AI
+      const chatMessages: any[] = [systemMessage, ...messages, userMsg];
+      const historyOriginalLength = chatMessages.length;
+      
       let toolsUsedTotal = 0;
       let promptTokensTotal = 0;
       let evalTokensTotal = 0;
       let iteration = 0;
-      const maxIterations = 20;
+      const maxIterations = 10;
       let planStepIndex = 0;
 
       while (iteration < maxIterations) {
@@ -539,19 +543,15 @@ export const App = () => {
             thinkingText = chunk.thinking;
             setCurrentThinking(thinkingText);
           }
-          // Capture tool calls as they come in
           if (chunk.toolCalls?.length) {
             pendingToolCalls = chunk.toolCalls;
           }
           if (chunk.done) {
             iterationPromptTokens = chunk.promptTokens || 0;
             iterationEvalTokens = chunk.evalTokens || 0;
-            
-            // The prompt tokens for this iteration is the actual context size
             promptTokensTotal = iterationPromptTokens; 
             evalTokensTotal += iterationEvalTokens;
 
-            // Update context stats in real-time
             setStats(prev => ({
               ...prev,
               promptTokens: iterationPromptTokens,
@@ -562,25 +562,21 @@ export const App = () => {
         }
 
         if (abortRequested.current) break;
-        fullResponse += responseText;
 
-        // Use captured tool calls from the stream
         const toolCalls = pendingToolCalls;
-
         if (!toolCalls || toolCalls.length === 0) {
-          // No tool calls, we're done
           if (responseText) {
             chatMessages.push({ role: 'assistant', content: responseText });
           }
           break;
         }
 
-        // Add assistant message with tool calls
+        // Assistant message with tool calls MUST be in history for Turn 2 to work
         chatMessages.push({ 
           role: 'assistant', 
-          content: responseText,
+          content: responseText || 'Executing tools...', // Some backends require content
           tool_calls: toolCalls,
-        } as any);
+        });
 
         // Execute tool calls
         for (const toolCall of toolCalls) {
@@ -589,7 +585,6 @@ export const App = () => {
           const toolName = toolCall.function.name;
           const args = toolCall.function.arguments || {};
 
-          // Mark plan step as running
           if (planStepIndex < planSteps.length) {
             updatePlanStep(planStepIndex, 'running');
           }
@@ -617,7 +612,6 @@ export const App = () => {
             addInsight('error', `${toolName}: ${toolResult.error}`);
           }
 
-          // Mark plan step as done
           if (planStepIndex < planSteps.length) {
             updatePlanStep(planStepIndex, toolResult.success ? 'done' : 'error');
           }
@@ -628,62 +622,49 @@ export const App = () => {
 
           chatMessages.push({
             role: 'tool',
-            content: toolResult.success ? toolResult.result || '' : `Error: ${toolResult.error}`,
+            content: toolResult.success ? toolResult.result || 'Done' : `Error: ${toolResult.error}`,
+            tool_call_id: toolCall.id || `call_${Date.now()}_${toolsUsedTotal}`,
+            diff: toolResult.diff,
           });
         }
       }
 
       if (abortRequested.current) {
         addInsight('warning', 'Process aborted by user');
-        setMessages(prev => [...prev, { role: 'system', content: 'Process aborted.' }]);
+        chatMessages.push({ role: 'system', content: 'Process aborted.' });
       }
 
-      // Mark remaining plan steps as done if no more tool calls
       for (let i = planStepIndex; i < planSteps.length; i++) {
         updatePlanStep(i, 'done');
       }
 
       setIsStreaming(false);
+      setIsPlanning(false);
       setCurrentThinking('');
 
-      if (fullResponse) {
-        setMessages(prev => [...prev, { role: 'assistant', content: fullResponse }]);
-      }
-
-      const totalContext = Math.max(stats.maxPromptTokens, promptTokensTotal) + evalTokensTotal;
-
-      if (totalContext > contextWindow * 0.8) {
-        addInsight('warning', `High context: ${Math.round(totalContext / contextWindow * 100)}%`);
-      }
+      // FINALLY update the visible state with the whole interaction block
+      const newHistoryEntries = chatMessages.slice(historyOriginalLength - 1); // Start from userMsg
+      setMessages(prev => [...prev, ...newHistoryEntries]);
 
       setStats(prev => ({
         ...prev,
         isThinking: false,
         toolsUsed: prev.toolsUsed + toolsUsedTotal,
-        // The last iterationPromptTokens (promptTokensTotal) represents the current context size
         promptTokens: promptTokensTotal, 
-        evalTokens: prev.evalTokens, // already updated in the loop
+        evalTokens: prev.evalTokens,
         maxPromptTokens: Math.max(prev.maxPromptTokens, promptTokensTotal),
       }));
 
-      updateStep(stepId, toolsUsedTotal > 0 ? 'done' : 'done', `${toolsUsedTotal} tools used`);
+      updateStep(stepId, 'done', `${toolsUsedTotal} tools used`);
 
-      if (toolsUsedTotal > 0) {
-        setMessages(prev => [...prev, { 
-          role: 'system', 
-          content: `Completed ${toolsUsedTotal} tool call(s).` 
-        }]);
-      }
-      // Queue processing is handled by useEffect when isThinking becomes false
     } catch (error: any) {
       setIsStreaming(false);
       setIsPlanning(false);
       setCurrentThinking('');
-      setMessages(prev => [...prev, { role: 'assistant', content: `Error: ${error.message}` }]);
+      setMessages(prev => [...prev, userMsg, { role: 'assistant', content: `Error: ${error.message}` }]);
       setStats(prev => ({ ...prev, isThinking: false }));
       updateStep(stepId, 'error', error.message);
       addInsight('error', error.message);
-      // Queue processing is handled by useEffect when isThinking becomes false
     }
   };
 
@@ -915,10 +896,13 @@ export const App = () => {
       <Box flexDirection="column" flexGrow={1} borderStyle="single" borderColor="blue">
         <Box justifyContent="space-between" marginBottom={1} flexShrink={0}>
           <Text color="cyan" bold>Chat</Text>
-          <Text color={stats.isThinking ? 'cyan' : 'gray'}>
-            {stats.isThinking ? 'Processing...' : isProcessingQueue ? 'Queue...' : 'Ready'}
-            {queuedMessages.length > 0 && !stats.isThinking ? ` (${queuedMessages.length} queued)` : ''}
-          </Text>
+          <Box flexDirection="row">
+            {!stats.isThinking && !isProcessingQueue && <Text color="green">● </Text>}
+            <Text color={stats.isThinking ? 'cyan' : 'gray'}>
+              {stats.isThinking ? 'Processing...' : isProcessingQueue ? 'Queue...' : 'Ready'}
+              {queuedMessages.length > 0 && !stats.isThinking ? ` (${queuedMessages.length} queued)` : ''}
+            </Text>
+          </Box>
         </Box>
 
         <Box flexDirection="column" marginBottom={1} flexGrow={1} overflow="hidden">
@@ -928,26 +912,57 @@ export const App = () => {
             </Box>
           )}
 
-          {messages.slice(0, messages.length - scrollOffset).slice(-(terminalHeight - 10)).map((msg, index) => (
-            <Box key={index} marginBottom={0.5} flexShrink={0}>
-              <Box flexDirection="column">
-                <Box flexDirection="row">
-                  <Text color={msg.role === 'user' ? 'blue' : msg.role === 'system' ? 'gray' : msg.role === 'tool' ? 'green' : 'cyan'} bold>
-                    {msg.role === 'user' ? '› ' : msg.role === 'system' ? 'ℹ ' : msg.role === 'tool' ? '🔧 ' : '🤖 '}
-                  </Text>
-                  <Text color={msg.role === 'system' ? 'gray' : 'white'}>
-                    {(msg.content.split('\n')[0] || '').slice(0, 80)}
-                    {(msg.content.split('\n')[0] || '').length > 80 ? '...' : ''}
-                  </Text>
-                </Box>
-                {msg.content.includes('\n') && (
-                  <Box paddingLeft={2}>
-                    <MultiLineText text={msg.content} color={msg.role === 'system' ? 'gray' : 'white'} />
+          {(() => {
+            const availableLines = terminalHeight - 14; // Approximate space for chat
+            let currentLines = 0;
+            const messagesToRender: Message[] = [];
+            
+            // Iterate backwards from the scroll point to fill the available space
+            const baseMessages = messages.slice(0, messages.length - scrollOffset);
+            for (let i = baseMessages.length - 1; i >= 0; i--) {
+              const msg = baseMessages[i];
+              if (!msg) continue;
+
+              // Estimate lines: header(2) + diff(if exists, max 17) + content(if exists, max 8)
+              let estimatedLines = 2;
+              if (msg.diff) estimatedLines += 17;
+              if (msg.content.includes('\n')) estimatedLines += 8;
+              else if (msg.content.length > 80) estimatedLines += Math.ceil(msg.content.length / 80);
+
+              if (currentLines + estimatedLines > availableLines && messagesToRender.length > 0) {
+                break;
+              }
+              
+              currentLines += estimatedLines;
+              messagesToRender.unshift(msg);
+            }
+
+            return messagesToRender.map((msg, index) => (
+              <Box key={index} marginBottom={0.5} flexShrink={0}>
+                <Box flexDirection="column">
+                  <Box flexDirection="row">
+                    <Text color={msg.role === 'user' ? 'blue' : msg.role === 'system' ? 'gray' : msg.role === 'tool' ? 'green' : 'cyan'} bold>
+                      {msg.role === 'user' ? '› ' : msg.role === 'system' ? 'ℹ ' : msg.role === 'tool' ? '🔧 ' : '🤖 '}
+                    </Text>
+                    <Text color={msg.role === 'system' ? 'gray' : 'white'}>
+                      {(msg.content.split('\n')[0] || '').slice(0, 80)}
+                      {(msg.content.split('\n')[0] || '').length > 80 ? '...' : ''}
+                    </Text>
                   </Box>
-                )}
+                  {msg.diff && (
+                    <Box paddingLeft={2}>
+                      <DiffText diff={msg.diff} />
+                    </Box>
+                  )}
+                  {msg.content.includes('\n') && (
+                    <Box paddingLeft={2}>
+                      <MultiLineText text={msg.content} color={msg.role === 'system' ? 'gray' : 'white'} />
+                    </Box>
+                  )}
+                </Box>
               </Box>
-            </Box>
-          ))}
+            ));
+          })()}
 
           {isStreaming && currentContent && (
             <Box marginBottom={0.5} flexShrink={0}>
@@ -1063,7 +1078,7 @@ export const App = () => {
               <Box key={step.id} paddingX={1} paddingY={0}>
                 {step.status === 'pending' && <Text color="gray">○ </Text>}
                 {step.status === 'running' && <Spinner type="dots" />}
-                {step.status === 'done' && <Text color="cyan">✓ </Text>}
+                {step.status === 'done' && <Text color="green">● </Text>}
                 {step.status === 'error' && <Text color="red">✗ </Text>}
                 <Text color={step.status === 'done' ? 'gray' : 'white'}>{step.description}</Text>
               </Box>
@@ -1108,21 +1123,40 @@ export const App = () => {
                 <Text color="gray"> Loading...</Text>
               </Box>
             ) : (
-              availableModels.slice(0, 10).map((name, i) => (
-                <Box key={i} paddingX={1} paddingY={0}>
-                  {i === modelSelectorIndex ? (
-                    <>
-                      <Text color="cyan" bold>❯ </Text>
-                      <Text color="white" bold>{name}</Text>
-                    </>
-                  ) : (
-                    <>
-                      <Text color="gray">  </Text>
-                      <Text color="white">{name}</Text>
-                    </>
-                  )}
-                </Box>
-              ))
+              (() => {
+                // Show a window of 10 models around the current selection
+                const total = availableModels.length;
+                let start = Math.max(0, modelSelectorIndex - 5);
+                let end = Math.min(total, start + 10);
+                if (end - start < 10 && start > 0) {
+                  start = Math.max(0, end - 10);
+                }
+                
+                return (
+                  <>
+                    {start > 0 && <Box paddingX={1}><Text color="gray">... ({start} more above)</Text></Box>}
+                    {availableModels.slice(start, end).map((name, i) => {
+                      const actualIdx = start + i;
+                      return (
+                        <Box key={actualIdx} paddingX={1} paddingY={0}>
+                          {actualIdx === modelSelectorIndex ? (
+                            <>
+                              <Text color="cyan" bold>❯ </Text>
+                              <Text color="white" bold>{name}</Text>
+                            </>
+                          ) : (
+                            <>
+                              <Text color="gray">  </Text>
+                              <Text color="white">{name}</Text>
+                            </>
+                          )}
+                        </Box>
+                      );
+                    })}
+                    {end < total && <Box paddingX={1}><Text color="gray">... ({total - end} more below)</Text></Box>}
+                  </>
+                );
+              })()
             )}
           </Box>
         )}
@@ -1195,5 +1229,30 @@ function MultiLineText({ text, color = 'white' }: { text: string; color?: string
         </Box>
       ))}
     </>
+  );
+}
+
+function DiffText({ diff }: { diff: string }) {
+  const allLines = diff.split('\n').slice(4); // Skip standard patch headers
+  const maxDiffLines = 15;
+  const lines = allLines.length > maxDiffLines 
+    ? [...allLines.slice(0, 10), `... (${allLines.length - 15} lines omitted) ...`, ...allLines.slice(-5)]
+    : allLines;
+
+  return (
+    <Box flexDirection="column" marginY={1} paddingX={1} borderStyle="single" borderColor="gray">
+      {lines.map((line, i) => {
+        let color = 'white';
+        if (line.startsWith('+')) color = 'green';
+        else if (line.startsWith('-')) color = 'red';
+        else if (line.startsWith('@')) color = 'cyan';
+        
+        return (
+          <Box key={i}>
+            <Text color={color}>{line}</Text>
+          </Box>
+        );
+      })}
+    </Box>
   );
 }
