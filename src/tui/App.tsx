@@ -8,6 +8,8 @@ import { ToolExecutor, TOOLS, type ToolResult } from '../services/ToolRegistry.j
 import { ConfigService } from '../services/ConfigService.js';
 import { exec } from 'child_process';
 import { promisify } from 'util';
+import path from 'path';
+import { readFile } from 'fs/promises';
 
 const execPromise = promisify(exec);
 
@@ -99,7 +101,7 @@ const COMMANDS = [
   { name: '/clear', desc: 'Clear chat', key: 'c' },
   { name: '/compact', desc: 'Compact history', key: 'p' },
   { name: '/new', desc: 'New session', key: 'n' },
-  { name: '/model', desc: 'Switch model', key: 'm' },
+  { name: '/models', desc: 'Switch model', key: 'm' },
   { name: '/host', desc: 'Change host', key: 'h' },
   { name: '/help', desc: 'Show help manual', key: '?' },
   { name: '/exit', desc: 'Exit', key: 'q' },
@@ -121,7 +123,7 @@ DESCRIPTION
 
 COMMANDS
     /agent [name]     Switch between specialized agents
-    /model [name]     Switch LLM model
+    /models [name]    Switch LLM model
     /host [url]       Change Ollama host URL
     /clear            Clear chat history
     /new              Start a new session
@@ -143,7 +145,7 @@ AGENTS
 
 EXAMPLES
     /agent build          Switch to build agent
-    /model llama3.2       Use llama3.2 model
+    /models llama3.2      Use llama3.2 model
     /host http://remote:11434  Connect to remote Ollama
 
 FILES
@@ -233,6 +235,7 @@ export const App = () => {
   const [showFileSuggestions, setShowFileSuggestions] = useState(false);
   const [fileSuggestions, setFileSuggestions] = useState<string[]>([]);
   const [selectedFileIndex, setSelectedFileIndex] = useState(0);
+  const [fileFilter, setFileFilter] = useState('');
   const [messageOffset, setMessageOffset] = useState(0);
   const [showSidebar, setShowSidebar] = useState(true);
   const [toolPreviews, setToolPreviews] = useState<ToolPreview[]>([]);
@@ -349,11 +352,59 @@ export const App = () => {
     if (showModelSelector) return;
     if (char === '@' && !showFileSuggestions && !showCommandList) {
       setInput(p => p + '@');
+      setFileFilter('');
       getFiles().then(files => { setFileSuggestions(files); setShowFileSuggestions(true); setSelectedFileIndex(0); });
     }
   });
 
   useInput((input, key) => {
+    if (pendingConfirmation) return;
+    if (showModelSelector || showCommandList) return;
+    if (!showFileSuggestions) return;
+    
+    const atIndex = input.lastIndexOf('@');
+    const afterAt = atIndex >= 0 ? input.slice(atIndex + 1).toLowerCase() : '';
+    
+    if (key.upArrow) {
+      setSelectedFileIndex(p => p > 0 ? p - 1 : fileSuggestions.length - 1);
+    } else if (key.downArrow) {
+      setSelectedFileIndex(p => p < fileSuggestions.length - 1 ? p + 1 : 0);
+    } else if (key.return) {
+      if (fileSuggestions[selectedFileIndex]) { 
+        setInput(input.slice(0, atIndex) + fileSuggestions[selectedFileIndex] + ' '); 
+      }
+      setShowFileSuggestions(false);
+      setFileFilter('');
+    } else if (key.escape) { 
+      setShowFileSuggestions(false); 
+      setFileFilter('');
+    } else if (key.tab && fileSuggestions.length > 0) {
+      const selected = fileSuggestions[selectedFileIndex];
+      if (selected) {
+        setInput(input.slice(0, atIndex) + selected + ' ');
+        setShowFileSuggestions(false);
+        setFileFilter('');
+      }
+    }
+  });
+
+  useEffect(() => {
+    if (showFileSuggestions) {
+      const atIndex = input.lastIndexOf('@');
+      if (atIndex >= 0) {
+        const filter = input.slice(atIndex + 1).toLowerCase();
+        setFileFilter(filter);
+        setFileSuggestions(prev => {
+          if (!filter) return prev;
+          return prev.filter(f => f.toLowerCase().includes(filter));
+        });
+        setSelectedFileIndex(0);
+      }
+    }
+  }, [input, showFileSuggestions]);
+
+  useInput((input, key) => {
+    if (showModelSelector || showFileSuggestions || showCommandList) return;
     if (pendingConfirmation) {
       if (key.return || input === 'y' || input === 'Y') {
         pendingConfirmation.resolve(true);
@@ -364,17 +415,6 @@ export const App = () => {
       }
       return;
     }
-    if (!showFileSuggestions) return;
-    if (key.upArrow) setSelectedFileIndex(p => p > 0 ? p - 1 : fileSuggestions.length - 1);
-    else if (key.downArrow) setSelectedFileIndex(p => p < fileSuggestions.length - 1 ? p + 1 : 0);
-    else if (key.return) {
-      if (fileSuggestions[selectedFileIndex]) { const atIndex = input.lastIndexOf('@'); setInput(input.slice(0, atIndex) + fileSuggestions[selectedFileIndex] + ' '); }
-      setShowFileSuggestions(false);
-    } else if (key.escape) setShowFileSuggestions(false);
-  });
-
-  useInput((input, key) => {
-    if (showModelSelector || showFileSuggestions || showCommandList) return;
     if (key.upArrow) {
       if (commandHistory.length === 0) return;
       const newIndex = historyIndex < commandHistory.length - 1 ? historyIndex + 1 : historyIndex;
@@ -412,6 +452,28 @@ export const App = () => {
     });
   }, []);
 
+  const extractFileReferences = async (text: string): Promise<{ cleanText: string; filesContent: string }> => {
+    const fileRegex = /@([^\s@]+)/g;
+    const matches = [...text.matchAll(fileRegex)];
+    if (matches.length === 0) return { cleanText: text, filesContent: '' };
+
+    let filesContent = '';
+    const cwd = process.cwd();
+    for (const match of matches) {
+      const filePath = match[1];
+      if (!filePath) continue;
+      try {
+        const fullPath = path.isAbsolute(filePath) ? filePath : path.join(cwd, filePath);
+        const content = await readFile(fullPath, 'utf-8');
+        filesContent += `\n\n--- File: ${filePath} ---\n${content}\n--- End: ${filePath} ---\n`;
+      } catch {
+        filesContent += `\n\n--- File: ${filePath} ---\n[File not found or unreadable]\n--- End: ${filePath} ---\n`;
+      }
+    }
+    const cleanText = text.replace(fileRegex, '').trim();
+    return { cleanText, filesContent };
+  };
+
   const handleSubmit = async (value: string) => {
     if (!value) return;
     setCommandHistory(p => [...p, value]);
@@ -423,7 +485,14 @@ export const App = () => {
       return;
     }
     if (stats.isThinking) { setQueuedMessages(p => [...p, value]); addInsight('info', `Queued #${queuedMessages.length + 1}`); setInput(''); return; }
-    const userMsg: Message = { role: 'user', content: value };
+    
+    const { cleanText, filesContent } = await extractFileReferences(value);
+    const enhancedContent = filesContent ? `${cleanText}\n\n${filesContent}` : cleanText;
+    const userMsg: Message = { role: 'user', content: enhancedContent };
+    if (filesContent) {
+      const fileCount = (value.match(/@([^\s@]+)/g) || []).length;
+      addInsight('info', `Attached ${fileCount} file${fileCount > 1 ? 's' : ''}`);
+    }
     setInput(''); setMessageOffset(0);
     setStats(p => ({ ...p, isThinking: true }));
     abortRequested.current = false;
@@ -539,7 +608,7 @@ export const App = () => {
         addInsight('success', 'New session');
         break;
       case '/exit': case '/quit': exit(); break;
-      case '/model':
+      case '/models':
         if (arg === 'list' || !arg) { ollama.listModels().then(models => { setAvailableModels(models.map((m: any) => m.name)); setShowModelSelector(true); setModelSelectorIndex(0); setModelScrollOffset(0); }); }
         else { setModel(arg); addInsight('success', `Model: ${arg}`); }
         break;
@@ -791,12 +860,17 @@ export const App = () => {
       paddingX={1}
       marginTop={1}
     >
-      <Text bold color={THEME.info}>Files</Text>
-      {fileSuggestions.slice(0, 5).map((file, i) => (
-        <Text key={i} color={i === selectedFileIndex ? THEME.accent : THEME.textMuted}>
-          {i === selectedFileIndex ? '▸' : ' '} {truncate(file, chatWidth - 6)}
-        </Text>
-      ))}
+      <Text bold color={THEME.info}>Files {fileFilter ? `(filter: "${fileFilter}")` : ''}</Text>
+      {fileSuggestions.length === 0 ? (
+        <Text color={THEME.textDim}>No matches</Text>
+      ) : (
+        fileSuggestions.slice(0, 8).map((file, i) => (
+          <Text key={i} color={i === selectedFileIndex ? THEME.accent : THEME.textMuted}>
+            {i === selectedFileIndex ? '▸' : ' '} {truncate(file, chatWidth - 6)}
+          </Text>
+        ))
+      )}
+      <Text color={THEME.textDim}>↑↓ navigate • Tab complete • Enter select • Esc close</Text>
     </Box>
   );
 
@@ -861,7 +935,12 @@ export const App = () => {
                   if (val === '/') { 
                     setShowCommandList(true); 
                     setSelectedCommandIndex(0); 
-                  } else setShowCommandList(false); 
+                    setShowFileSuggestions(false);
+                  } else if (!val.includes('@') && showFileSuggestions) {
+                    setShowFileSuggestions(false);
+                  } else {
+                    setShowCommandList(false); 
+                  }
                 }}
                 onSubmit={(val) => { 
                   setShowCommandList(false); 

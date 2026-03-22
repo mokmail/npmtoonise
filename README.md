@@ -35,7 +35,7 @@ toonise
 | Command | Description |
 |---------|-------------|
 | `/agent [name]` | Switch agent (build, explore, etc.) |
-| `/model [name]` | Switch model |
+| `/models [name]` | Switch model |
 | `/host [url]` | Change Ollama host |
 | `/compact` | Compact conversation history |
 | `/clear` | Clear chat |
