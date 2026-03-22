@@ -8,11 +8,7 @@ const program = new Command();
 program
   .name('toonise')
   .description('A high-performance CLI developer assistant')
-  .version('0.1.0');
-
-program
-  .command('tui')
-  .description('Launch the interactive Terminal User Interface')
+  .version('0.1.0')
   .action(() => {
     render(React.createElement(App));
   });

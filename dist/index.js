@@ -1,11 +1,5 @@
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
-var __require = /* @__PURE__ */ ((x) => typeof require !== "undefined" ? require : typeof Proxy !== "undefined" ? new Proxy(x, {
-  get: (a, b) => (typeof require !== "undefined" ? require : a)[b]
-}) : x)(function(x) {
-  if (typeof require !== "undefined") return require.apply(this, arguments);
-  throw Error('Dynamic require of "' + x + '" is not supported');
-});
 var __esm = (fn, res) => function __init() {
   return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
 };
@@ -22,10 +16,15 @@ __export(ToolRegistry_exports, {
   formatToolsForPrompt: () => formatToolsForPrompt
 });
 import fs from "fs/promises";
+import { readFileSync } from "fs";
 import path from "path";
 import { exec } from "child_process";
 import { promisify } from "util";
 import "ollama";
+import { PDFParse } from "pdf-parse";
+import mammoth from "mammoth";
+import ExcelJS from "exceljs";
+import { createTwoFilesPatch } from "diff";
 function formatToolsForPrompt() {
   return TOOLS.map((t) => {
     const props = Object.entries(t.inputSchema.properties).map(([name, info]) => `    - ${name}: ${info.description}`).join("\n");
@@ -43,13 +42,13 @@ var init_ToolRegistry = __esm({
     TOOLS = [
       {
         name: "read",
-        description: "Read file contents from the local filesystem. Supports line ranges for large files.",
+        description: "Read file contents. Supports text files, PDF (.pdf), Word (.docx), and Excel (.xlsx).",
         inputSchema: {
           type: "object",
           properties: {
             filePath: { type: "string", description: "Absolute path to the file to read" },
-            offset: { type: "number", description: "Line number to start reading from (1-indexed)", minimum: 1 },
-            limit: { type: "number", description: "Maximum number of lines to read" }
+            offset: { type: "number", description: "Line number to start reading from (for text files)", minimum: 1 },
+            limit: { type: "number", description: "Maximum number of lines to read (for text files)" }
           },
           required: ["filePath"]
         }
@@ -178,14 +177,54 @@ var init_ToolRegistry = __esm({
     ];
     ToolExecutor = class {
       cwd;
-      constructor(cwd = process.cwd()) {
+      confirmCallback;
+      constructor(cwd = process.cwd(), confirmCallback) {
         this.cwd = cwd;
+        if (confirmCallback) {
+          this.confirmCallback = confirmCallback;
+        }
       }
       setCwd(cwd) {
         this.cwd = cwd;
       }
+      setConfirmCallback(callback) {
+        if (callback) {
+          this.confirmCallback = callback;
+        }
+      }
+      requiresConfirmation(toolName, args) {
+        if (toolName !== "bash") return false;
+        const command = (args.command || "").toLowerCase();
+        const privilegedPatterns = [
+          /^\s*sudo\s+/,
+          /^\s*su\s+/,
+          /\bsudo\s+/,
+          /\bsu\s+-c/,
+          /pkexec/,
+          /doas/,
+          /runas/,
+          /netsh\s+advfirewall/,
+          /reg\s+(add|delete|import)/i,
+          /sc\s+(create|config|delete)/i,
+          /wevtutil.*clear-log/i,
+          /bcdedit/i,
+          /diskpart/i,
+          /fsutil/i,
+          /dism/i,
+          /sfc\s+\/scannow/i
+        ];
+        return privilegedPatterns.some((pattern) => pattern.test(command));
+      }
       async execute(toolName, args) {
         try {
+          if (this.requiresConfirmation(toolName, args)) {
+            if (this.confirmCallback) {
+              const confirmed = await this.confirmCallback(toolName, args);
+              if (!confirmed) {
+                return { tool: toolName, success: false, error: "Operation cancelled by user" };
+              }
+            }
+          }
           switch (toolName) {
             case "read":
               return await this.read(args.filePath, args.offset, args.limit);
@@ -216,9 +255,42 @@ var init_ToolRegistry = __esm({
           return { tool: toolName, success: false, error: error.message };
         }
       }
+      async getDiff(filePath, oldContent, newContent) {
+        const fileName = path.basename(filePath);
+        return createTwoFilesPatch(fileName, fileName, oldContent, newContent, "", "", { context: 3 });
+      }
       async read(filePath, offset, limit) {
         try {
-          let content = await fs.readFile(filePath, "utf8");
+          const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(this.cwd, filePath);
+          const ext = path.extname(absolutePath).toLowerCase();
+          if (ext === ".pdf") {
+            const dataBuffer = readFileSync(absolutePath);
+            const parser = new PDFParse({ data: new Uint8Array(dataBuffer) });
+            const data = await parser.getText();
+            await parser.destroy();
+            return { tool: "read", success: true, result: data.text };
+          }
+          if (ext === ".docx") {
+            const result = await mammoth.extractRawText({ path: absolutePath });
+            return { tool: "read", success: true, result: result.value };
+          }
+          if (ext === ".xlsx") {
+            const workbook = new ExcelJS.Workbook();
+            await workbook.xlsx.readFile(absolutePath);
+            let content2 = "";
+            workbook.eachSheet((sheet, id) => {
+              content2 += `Sheet ${sheet.name}:
+`;
+              sheet.eachRow((row, rowNumber) => {
+                const values = Array.isArray(row.values) ? row.values.slice(1) : [];
+                content2 += `${rowNumber}: ${values.join(" | ")}
+`;
+              });
+              content2 += "\n";
+            });
+            return { tool: "read", success: true, result: content2 };
+          }
+          let content = await fs.readFile(absolutePath, "utf8");
           const lines = content.split("\n");
           if (offset !== void 0 || limit !== void 0) {
             const start = (offset || 1) - 1;
@@ -234,10 +306,16 @@ var init_ToolRegistry = __esm({
         try {
           const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(this.cwd, filePath);
           const dir = path.dirname(absolutePath);
+          let oldContent = "";
+          try {
+            oldContent = await fs.readFile(absolutePath, "utf8");
+          } catch (e) {
+          }
           await fs.mkdir(dir, { recursive: true });
           await fs.writeFile(absolutePath, content, "utf8");
           const stats = await fs.stat(absolutePath);
-          return { tool: "write", success: true, result: `Wrote ${absolutePath} (${stats.size} bytes)` };
+          const diff = await this.getDiff(absolutePath, oldContent, content);
+          return { tool: "write", success: true, result: `Wrote ${absolutePath} (${stats.size} bytes)`, diff };
         } catch (error) {
           return { tool: "write", success: false, error: error.message };
         }
@@ -245,14 +323,15 @@ var init_ToolRegistry = __esm({
       async edit(filePath, oldString, newString, replaceAll = false) {
         try {
           const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(this.cwd, filePath);
-          const content = await fs.readFile(absolutePath, "utf8");
-          if (!content.includes(oldString)) {
+          const oldContent = await fs.readFile(absolutePath, "utf8");
+          if (!oldContent.includes(oldString)) {
             return { tool: "edit", success: false, error: `oldString not found in file` };
           }
-          const newContent = replaceAll ? content.split(oldString).join(newString) : content.replace(oldString, newString);
+          const newContent = replaceAll ? oldContent.split(oldString).join(newString) : oldContent.replace(oldString, newString);
           await fs.writeFile(absolutePath, newContent, "utf8");
           const stats = await fs.stat(absolutePath);
-          return { tool: "edit", success: true, result: `Edited ${absolutePath} (${stats.size} bytes)` };
+          const diff = await this.getDiff(absolutePath, oldContent, newContent);
+          return { tool: "edit", success: true, result: `Edited ${absolutePath} (${stats.size} bytes)`, diff };
         } catch (error) {
           return { tool: "edit", success: false, error: error.message };
         }
@@ -260,13 +339,20 @@ var init_ToolRegistry = __esm({
       async patch(filePath, patchContent) {
         try {
           const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(this.cwd, filePath);
+          let oldContent = "";
+          try {
+            oldContent = await fs.readFile(absolutePath, "utf8");
+          } catch (e) {
+          }
           const patchFile = `${absolutePath}.patch`;
           await fs.writeFile(patchFile, patchContent, "utf8");
           try {
             const { stdout, stderr } = await execPromise(`patch "${absolutePath}" "${patchFile}"`);
             await fs.unlink(patchFile);
+            const newContent = await fs.readFile(absolutePath, "utf8");
+            const diff = await this.getDiff(absolutePath, oldContent, newContent);
             const stats = await fs.stat(absolutePath);
-            return { tool: "patch", success: true, result: (stdout || stderr || "Patch applied") + ` (${stats.size} bytes)` };
+            return { tool: "patch", success: true, result: (stdout || stderr || "Patch applied") + ` (${stats.size} bytes)`, diff };
           } catch (err) {
             if (await fs.stat(patchFile).catch(() => null)) await fs.unlink(patchFile);
             return { tool: "patch", success: false, error: err.stderr || err.message };
@@ -387,6 +473,24 @@ var OllamaService = class {
   constructor(host = "http://localhost:11434") {
     this.client = new Ollama2({ host });
   }
+  sanitizeMessages(messages) {
+    return messages.map((m) => {
+      const sanitized = {
+        role: m.role,
+        content: m.content
+      };
+      if (m.tool_calls) {
+        sanitized.tool_calls = m.tool_calls;
+      }
+      if (m.thinking) {
+        sanitized.thinking = m.thinking;
+      }
+      if (m.tool_call_id) {
+        sanitized.tool_call_id = m.tool_call_id;
+      }
+      return sanitized;
+    });
+  }
   async *streamChat(model, messages, tools = TOOLS) {
     const toolDefs = tools.map((t) => ({
       type: "function",
@@ -398,10 +502,10 @@ var OllamaService = class {
     }));
     const response = await this.client.chat({
       model,
-      messages,
+      messages: this.sanitizeMessages(messages),
       stream: true,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      tools: toolDefs
+      tools: toolDefs.length > 0 ? toolDefs : void 0
     });
     let finalChunk = null;
     for await (const part of response) {
@@ -448,10 +552,10 @@ var OllamaService = class {
       try {
         const response = await this.client.chat({
           model,
-          messages: chatMessages,
+          messages: this.sanitizeMessages(chatMessages),
           stream: false,
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          tools: toolDefs
+          tools: toolDefs.length > 0 ? toolDefs : void 0
         });
         const msg = response.message;
         if (msg.content) {
@@ -470,8 +574,9 @@ var OllamaService = class {
         });
         for (const toolCall of toolCalls) {
           toolsUsed++;
-          const toolName = toolCall.function.name;
-          const args = toolCall.function.arguments || {};
+          const tc = toolCall;
+          const toolName = tc.function.name;
+          const args = tc.function.arguments || {};
           let toolResult;
           try {
             const { ToolExecutor: ToolExecutor2 } = await Promise.resolve().then(() => (init_ToolRegistry(), ToolRegistry_exports));
@@ -482,7 +587,8 @@ var OllamaService = class {
           }
           chatMessages.push({
             role: "tool",
-            content: toolResult.success ? toolResult.result || "" : `Error: ${toolResult.error}`
+            content: toolResult.success ? toolResult.result || "" : `Error: ${toolResult.error}`,
+            tool_call_id: tc.id || `call_${Date.now()}_${toolsUsed}`
           });
         }
       } catch (error) {
@@ -726,7 +832,10 @@ var schema = {
       type: "object",
       properties: {
         role: { type: "string" },
-        content: { type: "string" }
+        content: { type: "string" },
+        tool_calls: { type: "array" },
+        tool_call_id: { type: "string" },
+        diff: { type: "string" }
       }
     }
   }
@@ -768,10 +877,138 @@ import { promisify as promisify2 } from "util";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 var execPromise2 = promisify2(exec2);
 var CONTEXT_WINDOW = 128e3;
+var THEME = {
+  bg: "#0a0a0f",
+  surface: "#12121a",
+  surfaceHover: "#1a1a25",
+  border: "#2a2a3a",
+  borderLight: "#3a3a4a",
+  text: "#e4e4e7",
+  textMuted: "#71717a",
+  textDim: "#52525b",
+  accent: "#8b5cf6",
+  accentBright: "#a78bfa",
+  accentDim: "#6d28d9",
+  success: "#22c55e",
+  successDim: "#16a34a",
+  warning: "#f59e0b",
+  warningDim: "#d97706",
+  error: "#ef4444",
+  errorDim: "#dc2626",
+  info: "#3b82f6",
+  infoDim: "#2563eb",
+  highlight: "#c084fc",
+  userBubble: "#1e1b4b",
+  assistantBubble: "#18181b"
+};
+var COMMANDS = [
+  { name: "/agent", desc: "Switch agent", key: "a" },
+  { name: "/abort", desc: "Stop AI", key: "x" },
+  { name: "/clear", desc: "Clear chat", key: "c" },
+  { name: "/compact", desc: "Compact history", key: "p" },
+  { name: "/new", desc: "New session", key: "n" },
+  { name: "/model", desc: "Switch model", key: "m" },
+  { name: "/host", desc: "Change host", key: "h" },
+  { name: "/help", desc: "Show help manual", key: "?" },
+  { name: "/exit", desc: "Exit", key: "q" }
+];
+var HELP_TEXT = `
+TOONISE(1)                      User Manual                      TOONISE(1)
+
+NAME
+    toonise - A high-performance CLI developer assistant with TUI
+
+SYNOPSIS
+    toonise [options]
+
+DESCRIPTION
+    Toonise is an AI-powered terminal interface for developers. It connects
+    to local Ollama models to provide intelligent assistance with coding,
+    file operations, and development tasks.
+
+COMMANDS
+    /agent [name]     Switch between specialized agents
+    /model [name]     Switch LLM model
+    /host [url]       Change Ollama host URL
+    /clear            Clear chat history
+    /new              Start a new session
+    /compact          Compact conversation to save tokens
+    /abort            Stop current AI processing
+    /help             Show this help manual
+    /exit             Exit application
+
+KEYBOARD SHORTCUTS
+    Ctrl+B            Toggle sidebar visibility
+    \u2191 / \u2193             Navigate command history
+    @                 Trigger file suggestions
+    /                 Show command list
+    Tab               Complete file paths
+
+AGENTS
+    build             Coding assistant for writing and editing files
+    explore           Code analysis and exploration
+
+EXAMPLES
+    /agent build          Switch to build agent
+    /model llama3.2       Use llama3.2 model
+    /host http://remote:11434  Connect to remote Ollama
+
+FILES
+    ~/.config/toonise/config.json    Configuration file
+    ~/.config/toonise/history.json   Chat history
+
+ENVIRONMENT
+    OLLAMA_HOST         Default Ollama host URL
+
+SEE ALSO
+    ollama(1)
+
+VERSION
+    0.1.2
+
+AUTHORS
+    Written by the Toonise team.
+
+LICENSE
+    MIT License
+`;
+var SIDEBAR_WIDTH = 28;
+var progressBar = (percent, width) => {
+  const filled = Math.round(percent / 100 * width);
+  const empty = width - filled;
+  const bar = "\u2588".repeat(filled) + "\u2591".repeat(empty);
+  return bar;
+};
+var truncate = (str, max) => str.length > max ? str.slice(0, max - 1) + "\u2026" : str;
+var getStatusIcon = (status) => {
+  switch (status) {
+    case "done":
+      return "\u2713";
+    case "running":
+      return "\u25C9";
+    case "error":
+      return "\u2717";
+    default:
+      return "\u25CB";
+  }
+};
+var getStatusColor = (status) => {
+  switch (status) {
+    case "done":
+      return THEME.success;
+    case "running":
+      return THEME.accent;
+    case "error":
+      return THEME.error;
+    default:
+      return THEME.textDim;
+  }
+};
 var App = () => {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const terminalHeight = stdout?.rows || 24;
+  const terminalWidth = stdout?.columns || 80;
   const config = useMemo(() => new ConfigService(), []);
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState([]);
@@ -800,192 +1037,138 @@ var App = () => {
   const [currentContent, setCurrentContent] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
   const [showCommandList, setShowCommandList] = useState(false);
+  const [selectedCommandIndex, setSelectedCommandIndex] = useState(0);
   const [planSteps, setPlanSteps] = useState([]);
   const [isPlanning, setIsPlanning] = useState(false);
   const [showFileSuggestions, setShowFileSuggestions] = useState(false);
   const [fileSuggestions, setFileSuggestions] = useState([]);
   const [selectedFileIndex, setSelectedFileIndex] = useState(0);
-  const [scrollOffset, setScrollOffset] = useState(0);
+  const [messageOffset, setMessageOffset] = useState(0);
+  const [showSidebar, setShowSidebar] = useState(true);
+  const [toolPreviews, setToolPreviews] = useState([]);
+  const [modelScrollOffset, setModelScrollOffset] = useState(0);
+  const [pendingConfirmation, setPendingConfirmation] = useState(null);
   const abortRequested = React.useRef(false);
-  const toolExecutor = useMemo(() => new ToolExecutor(), []);
+  const toolExecutor = useMemo(() => new ToolExecutor(process.cwd(), async (tool, args) => {
+    return new Promise((resolve) => {
+      setPendingConfirmation({ tool, args, resolve });
+    });
+  }), []);
   const ollama = useMemo(() => new OllamaService(config.host), [config.host]);
   const agent = useMemo(() => AGENTS[agentKey] || AGENTS["build"] || { name: "Unknown", color: "white", systemPrompt: "" }, [agentKey]);
+  const sidebarVisible = showSidebar && terminalWidth > 80;
+  const chatWidth = sidebarVisible ? terminalWidth - SIDEBAR_WIDTH : terminalWidth;
+  const messageAreaHeight = terminalHeight - 8;
+  const visibleMessages = Math.floor(messageAreaHeight / 2);
   const addInsight = useCallback((type, message) => {
-    setStats((prev) => ({
-      ...prev,
-      insights: [...prev.insights.slice(-4), { type, message, timestamp: /* @__PURE__ */ new Date() }]
-    }));
+    setStats((prev) => ({ ...prev, insights: [...prev.insights.slice(-5), { type, message, timestamp: /* @__PURE__ */ new Date() }] }));
   }, []);
+  const addToolPreview = useCallback((tool, args) => {
+    const id = `preview-${Date.now()}`;
+    setToolPreviews((prev) => [...prev.slice(-3), { id, tool, args, status: "running", timestamp: /* @__PURE__ */ new Date() }]);
+    return id;
+  }, []);
+  const updateToolPreview = useCallback((id, result, diff, error) => {
+    setToolPreviews((prev) => prev.map((p) => p.id === id ? { ...p, status: error ? "error" : "done", result: result || "", diff: diff || "" } : p));
+  }, []);
+  const clearToolPreviews = useCallback(() => setToolPreviews([]), []);
   const addStep = useCallback((description) => {
     const id = Date.now();
-    setStats((prev) => ({
-      ...prev,
-      steps: [...prev.steps.slice(-9), { id, description, status: "running" }]
-    }));
+    setStats((prev) => ({ ...prev, steps: [...prev.steps.slice(-6), { id, description, status: "running" }] }));
     return id;
   }, []);
   const updateStep = useCallback((id, status, result) => {
-    setStats((prev) => ({
-      ...prev,
-      steps: prev.steps.map((s) => s.id === id ? { ...s, status, result: result || "" } : s)
-    }));
+    setStats((prev) => ({ ...prev, steps: prev.steps.map((s) => s.id === id ? { ...s, status, result: result || "" } : s) }));
   }, []);
   const generatePlan = useCallback(async (userPrompt) => {
-    const isArchitectureRequest = /architect|design|plan|structure|diagram|framework|organization|components|modules/i.test(userPrompt);
-    let planPromptContent;
-    if (isArchitectureRequest) {
-      const archPrompt = [
-        "Analyze this request and create a step-by-step execution plan for code architecture.",
-        "",
-        'Request: "' + userPrompt + '"',
-        "",
-        "Create:",
-        "1. A numbered list of implementation steps (max 10 steps)",
-        "2. A Mermaid flowchart diagram showing the architecture",
-        "",
-        "Steps format:",
-        "1. [action description]",
-        "2. [action description]",
-        "...",
-        "",
-        "Mermaid format (use a separate code block with ```mermaid):",
-        "```mermaid",
-        "flowchart TD",
-        "    %% architecture components",
-        "```"
-      ].join("\n");
-      planPromptContent = archPrompt;
-    } else {
-      planPromptContent = [
-        "Analyze this request and create a step-by-step execution plan.",
-        "Break it down into concrete actions.",
-        "",
-        'Request: "' + userPrompt + '"',
-        "",
-        "Respond with ONLY a numbered list of steps, one per line.",
-        "Each step should be a concise action description (max 60 characters).",
-        "Format:",
-        "1. [action description]",
-        "2. [action description]",
-        "..."
-      ].join("\n");
-    }
-    const planPrompt = {
-      role: "user",
-      content: planPromptContent
-    };
     try {
-      const response = await ollama.chat(model, [planPrompt], TOOLS, 1);
-      const planText = response.message?.content || "";
+      const response = await ollama.chat(model, [{ role: "user", content: `Create a plan for: ${userPrompt.slice(0, 100)}. Respond with numbered steps only.` }], [], 1);
+      const planText = response.message || "";
       const steps = [];
       const lines = planText.split("\n").filter((l) => /^\d+\./.test(l.trim()));
-      for (const line of lines) {
+      const baseId = Date.now();
+      for (const line of lines.slice(0, 8)) {
         const match = line.match(/^\d+\.\s*(.+)/);
-        if (match && match[1]) {
-          steps.push({
-            id: Date.now() + steps.length,
-            description: match[1].trim().slice(0, 60),
-            status: "pending"
-          });
+        if (match?.[1]) {
+          steps.push({ id: baseId + steps.length, description: match[1].trim().slice(0, 50), status: "pending" });
         }
       }
-      if (isArchitectureRequest) {
-        const mermaidMatch = planText.match(/```mermaid([\s\S]*?)```/);
-        if (mermaidMatch && mermaidMatch[1]) {
-          const mermaidContent = mermaidMatch[1].trim();
-          const timestamp = Date.now();
-          const filename = "architecture-" + timestamp + ".mmd";
-          const fileContent = "%% Architecture Plan - " + (/* @__PURE__ */ new Date()).toISOString().split("T")[0] + "\n%% Request: " + userPrompt.slice(0, 100) + "\n\n" + mermaidContent;
-          steps.unshift({
-            id: timestamp,
-            description: "Create architecture diagram",
-            status: "pending"
-          });
-          try {
-            const fs2 = __require("fs");
-            const dir = "./diagrams";
-            if (!fs2.existsSync(dir)) {
-              fs2.mkdirSync(dir, { recursive: true });
-            }
-            fs2.writeFileSync(dir + "/" + filename, fileContent, "utf-8");
-            const firstStep = steps[0];
-            if (firstStep) {
-              firstStep.status = "done";
-            }
-            addInsight("success", "Created " + dir + "/" + filename);
-          } catch (writeErr) {
-            console.error("Failed to write mermaid file:", writeErr);
-          }
-        }
-      }
-      return steps.slice(0, 10);
-    } catch (error) {
-      return [{
-        id: Date.now(),
-        description: "Process request",
-        status: "pending"
-      }];
+      return steps;
+    } catch {
+      return [{ id: Date.now(), description: "Process request", status: "pending" }];
     }
-  }, [ollama, model, addInsight]);
+  }, [ollama, model]);
   const updatePlanStep = useCallback((index, status) => {
     setPlanSteps((prev) => prev.map((s, i) => i === index ? { ...s, status } : s));
   }, []);
-  const clearPlan = useCallback(() => {
-    setPlanSteps([]);
-  }, []);
+  const clearPlan = useCallback(() => setPlanSteps([]), []);
   useEffect(() => {
     config.clearHistory();
     setMessages([]);
-    setStats({
-      currentJob: null,
-      isThinking: false,
-      toolsUsed: 0,
-      promptTokens: 0,
-      evalTokens: 0,
-      maxPromptTokens: 0,
-      modifiedFiles: [],
-      steps: [],
-      insights: []
-    });
+    setStats({ currentJob: null, isThinking: false, toolsUsed: 0, promptTokens: 0, evalTokens: 0, maxPromptTokens: 0, modifiedFiles: [], steps: [], insights: [] });
     ollama.listModels().then((models) => {
-      if (models && models.length > 0) {
-        if (model === "llama3") {
-          setModel(models[0]?.name || "llama3");
-        }
-      }
+      if (models?.length > 0 && model === "llama3") setModel(models[0]?.name || "llama3");
     });
   }, [ollama, config, model]);
   useEffect(() => {
     config.history = messages;
   }, [messages, config]);
   useEffect(() => {
-    ollama.getModelContextWindow(model).then((context) => {
-      setContextWindow(context);
-      addInsight("info", `Context: ${(context / 1e3).toFixed(0)}K`);
+    ollama.getModelContextWindow(model).then((c) => {
+      setContextWindow(c);
+      addInsight("info", `Context: ${(c / 1e3).toFixed(0)}K`);
     });
-  }, [model, ollama]);
+  }, [model, ollama, addInsight]);
+  useInput((inputStr, key) => {
+    if (pendingConfirmation) return;
+    if (!showCommandList && !showModelSelector && !showFileSuggestions && key.ctrl && inputStr === "b") {
+      setShowSidebar((p) => !p);
+      return;
+    }
+    if (!showCommandList) return;
+    if (key.upArrow) setSelectedCommandIndex((p) => p > 0 ? p - 1 : COMMANDS.length - 1);
+    else if (key.downArrow) setSelectedCommandIndex((p) => p < COMMANDS.length - 1 ? p + 1 : 0);
+    else if (key.return) {
+      const selected = COMMANDS[selectedCommandIndex];
+      if (selected) setInput(selected.name + " ");
+      setShowCommandList(false);
+    } else if (key.escape) setShowCommandList(false);
+  });
   useInput((input2, key) => {
-    if (!showModelSelector) return;
+    if (pendingConfirmation) return;
+    if (!showModelSelector || availableModels.length === 0) return;
+    const visibleModels = 8;
     if (key.upArrow) {
-      setModelSelectorIndex((prev) => prev > 0 ? prev - 1 : availableModels.length - 1);
+      setModelSelectorIndex((p) => {
+        const newIndex = p > 0 ? p - 1 : availableModels.length - 1;
+        if (newIndex < modelScrollOffset) setModelScrollOffset(newIndex);
+        return newIndex;
+      });
     } else if (key.downArrow) {
-      setModelSelectorIndex((prev) => prev < availableModels.length - 1 ? prev + 1 : 0);
+      setModelSelectorIndex((p) => {
+        const newIndex = p < availableModels.length - 1 ? p + 1 : 0;
+        if (newIndex >= modelScrollOffset + visibleModels) setModelScrollOffset(newIndex - visibleModels + 1);
+        return newIndex;
+      });
     } else if (key.return) {
-      if (availableModels[modelSelectorIndex]) {
-        const selected = availableModels[modelSelectorIndex];
+      const selected = availableModels[modelSelectorIndex];
+      if (selected) {
         setModel(selected);
-        setMessages((prev) => [...prev, { role: "system", content: `Switched to model: ${selected}` }]);
-        addInsight("info", `Model: ${selected}`);
+        setMessages((p) => [...p, { role: "system", content: `\u2713 Switched to ${selected}` }]);
+        addInsight("success", selected);
       }
       setShowModelSelector(false);
+      setModelScrollOffset(0);
     } else if (key.escape) {
       setShowModelSelector(false);
+      setModelScrollOffset(0);
     }
   });
-  useInput((char, key) => {
+  useInput((char) => {
+    if (pendingConfirmation) return;
     if (showModelSelector) return;
     if (char === "@" && !showFileSuggestions && !showCommandList) {
-      setInput((prev) => prev + "@");
+      setInput((p) => p + "@");
       getFiles().then((files) => {
         setFileSuggestions(files);
         setShowFileSuggestions(true);
@@ -994,21 +1177,26 @@ var App = () => {
     }
   });
   useInput((input2, key) => {
+    if (pendingConfirmation) {
+      if (key.return || input2 === "y" || input2 === "Y") {
+        pendingConfirmation.resolve(true);
+        setPendingConfirmation(null);
+      } else if (key.escape || input2 === "n" || input2 === "N") {
+        pendingConfirmation.resolve(false);
+        setPendingConfirmation(null);
+      }
+      return;
+    }
     if (!showFileSuggestions) return;
-    if (key.upArrow) {
-      setSelectedFileIndex((prev) => prev > 0 ? prev - 1 : fileSuggestions.length - 1);
-    } else if (key.downArrow) {
-      setSelectedFileIndex((prev) => prev < fileSuggestions.length - 1 ? prev + 1 : 0);
-    } else if (key.return) {
+    if (key.upArrow) setSelectedFileIndex((p) => p > 0 ? p - 1 : fileSuggestions.length - 1);
+    else if (key.downArrow) setSelectedFileIndex((p) => p < fileSuggestions.length - 1 ? p + 1 : 0);
+    else if (key.return) {
       if (fileSuggestions[selectedFileIndex]) {
         const atIndex = input2.lastIndexOf("@");
-        const newInput = input2.slice(0, atIndex) + fileSuggestions[selectedFileIndex] + " ";
-        setInput(newInput);
+        setInput(input2.slice(0, atIndex) + fileSuggestions[selectedFileIndex] + " ");
       }
       setShowFileSuggestions(false);
-    } else if (key.escape) {
-      setShowFileSuggestions(false);
-    }
+    } else if (key.escape) setShowFileSuggestions(false);
   });
   useInput((input2, key) => {
     if (showModelSelector || showFileSuggestions || showCommandList) return;
@@ -1026,33 +1214,23 @@ var App = () => {
       const newIndex = historyIndex - 1;
       setHistoryIndex(newIndex);
       setInput(commandHistory[commandHistory.length - 1 - newIndex] || "");
-    } else if (key.pageUp) {
-      setScrollOffset((prev) => Math.min(prev + 1, Math.max(0, messages.length - 3)));
-    } else if (key.pageDown) {
-      setScrollOffset((prev) => Math.max(prev - 1, 0));
-    } else if (key.escape) {
-      setShowCommandList(false);
-    }
+    } else if (key.escape) setShowCommandList(false);
   });
   useEffect(() => {
     config.model = model;
   }, [model, config]);
   const getDirContext = async () => {
     try {
-      const { stdout: ls } = await execPromise2("ls -laF");
-      const { stdout: tree } = await execPromise2('find . -type f -not -path "*/node_modules/*" -not -path "*/.git/*" -not -path "*/dist/*" | head -100');
-      return `CURRENT DIRECTORY:
-${ls}
-
-PROJECT FILES:
-${tree}`;
+      const { stdout: tree } = await execPromise2('find . -type f -not -path "*/node_modules/*" -not -path "*/.git/*" -not -path "*/dist/*" | head -50');
+      return `Files:
+${tree.slice(0, 500)}`;
     } catch {
-      return "Unable to read directory context";
+      return "Unable to read directory";
     }
   };
   const getFiles = async () => {
     try {
-      const { stdout: stdout2 } = await execPromise2('find . -type f -not -path "*/node_modules/*" -not -path "*/.git/*" -not -path "*/dist/*" -not -path "./.*" | head -50');
+      const { stdout: stdout2 } = await execPromise2('find . -type f -not -path "*/node_modules/*" -not -path "*/.git/*" -not -path "*/dist/*" -not -path "./.*" | head -30');
       return stdout2.split("\n").filter((f) => f.length > 0).map((f) => f.replace(/^\.\//, ""));
     } catch {
       return [];
@@ -1066,42 +1244,17 @@ ${tree}`;
         updated[existing] = { path: filePath, size, timestamp: /* @__PURE__ */ new Date() };
         return { ...prev, modifiedFiles: updated };
       }
-      return {
-        ...prev,
-        modifiedFiles: [...prev.modifiedFiles, { path: filePath, size, timestamp: /* @__PURE__ */ new Date() }]
-      };
+      return { ...prev, modifiedFiles: [...prev.modifiedFiles, { path: filePath, size, timestamp: /* @__PURE__ */ new Date() }] };
     });
   }, []);
-  const executeToolCall = useCallback(async (toolName, args) => {
-    setStats((prev) => ({ ...prev, currentJob: `${toolName}(${Object.keys(args).join(", ")})` }));
-    try {
-      const result = await toolExecutor.execute(toolName, args);
-      if (result.success) {
-        if ((toolName === "write" || toolName === "edit" || toolName === "patch") && args.filePath) {
-          const sizeMatch = result.result?.match(/\((\d+)\s*bytes\)/);
-          const size = sizeMatch && sizeMatch[1] ? parseInt(sizeMatch[1]) : 0;
-          trackModifiedFile(args.filePath, size);
-          addInsight("success", `${toolName === "write" ? "Wrote" : toolName === "edit" ? "Edited" : "Patched"} ${args.filePath}`);
-        }
-        if (toolName === "bash" && result.result) {
-          addInsight("info", `Bash: ${result.result.slice(0, 50)}...`);
-        }
-        return result.result || "Done";
-      }
-      addInsight("error", `${toolName} failed: ${result.error}`);
-      return `Error: ${result.error}`;
-    } finally {
-      setStats((prev) => ({ ...prev, currentJob: null }));
-    }
-  }, [toolExecutor, trackModifiedFile, addInsight]);
   const handleSubmit = async (value) => {
     if (!value) return;
-    setCommandHistory((prev) => [...prev, value]);
+    setCommandHistory((p) => [...p, value]);
     setHistoryIndex(-1);
     if (value.startsWith("/")) {
       if (value === "/abort" && stats.isThinking) {
         abortRequested.current = true;
-        addInsight("warning", "Aborting process...");
+        addInsight("warning", "Stopping...");
         setInput("");
         return;
       }
@@ -1111,54 +1264,41 @@ ${tree}`;
       return;
     }
     if (stats.isThinking) {
-      setQueuedMessages((prev) => [...prev, value]);
-      addInsight("info", `Queued (${queuedMessages.length + 1} pending)`);
+      setQueuedMessages((p) => [...p, value]);
+      addInsight("info", `Queued #${queuedMessages.length + 1}`);
       setInput("");
       return;
     }
     const userMsg = { role: "user", content: value };
-    const currentMessages = [...messages, userMsg];
-    setMessages(currentMessages);
     setInput("");
-    setScrollOffset(0);
-    setStats((prev) => ({ ...prev, isThinking: true }));
+    setMessageOffset(0);
+    setStats((p) => ({ ...p, isThinking: true }));
     abortRequested.current = false;
     setCurrentThinking("");
     setCurrentContent("");
     setIsStreaming(true);
     clearPlan();
-    const stepId = addStep(`Processing: ${value.slice(0, 40)}...`);
+    const stepId = addStep(`Processing`);
     try {
       setIsPlanning(true);
       const plan = await generatePlan(value);
-      if (abortRequested.current) throw new Error("Aborted by user");
+      if (abortRequested.current) throw new Error("Aborted");
       setPlanSteps(plan);
       setIsPlanning(false);
       const dirContext = await getDirContext();
-      const systemMessage = {
-        role: "system",
-        content: `${agent.systemPrompt}
+      const systemMessage = { role: "system", content: `${agent.systemPrompt}
 
-${dirContext}`
-      };
-      const chatMessages = [systemMessage, ...currentMessages];
-      let fullResponse = "";
-      let toolsUsedTotal = 0;
-      let promptTokensTotal = 0;
-      let evalTokensTotal = 0;
-      let iteration = 0;
-      const maxIterations = 20;
-      let planStepIndex = 0;
+${dirContext}` };
+      const chatMessages = [systemMessage, ...messages, userMsg];
+      const historyOriginalLength = chatMessages.length;
+      let toolsUsedTotal = 0, promptTokensTotal = 0, evalTokensTotal = 0, iteration = 0, planStepIndex = 0;
+      const maxIterations = 10;
       while (iteration < maxIterations) {
         if (abortRequested.current) break;
         iteration++;
         setCurrentThinking("");
         setCurrentContent("");
-        let responseText = "";
-        let thinkingText = "";
-        let iterationPromptTokens = 0;
-        let iterationEvalTokens = 0;
-        let pendingToolCalls = [];
+        let responseText = "", thinkingText = "", iterationPromptTokens = 0, iterationEvalTokens = 0, pendingToolCalls = [];
         for await (const chunk of ollama.streamChat(model, chatMessages, TOOLS)) {
           if (abortRequested.current) break;
           if (chunk.content) {
@@ -1169,137 +1309,80 @@ ${dirContext}`
             thinkingText = chunk.thinking;
             setCurrentThinking(thinkingText);
           }
-          if (chunk.toolCalls?.length) {
-            pendingToolCalls = chunk.toolCalls;
-          }
+          if (chunk.toolCalls?.length) pendingToolCalls = chunk.toolCalls;
           if (chunk.done) {
             iterationPromptTokens = chunk.promptTokens || 0;
             iterationEvalTokens = chunk.evalTokens || 0;
             promptTokensTotal = iterationPromptTokens;
             evalTokensTotal += iterationEvalTokens;
-            setStats((prev) => ({
-              ...prev,
-              promptTokens: iterationPromptTokens,
-              evalTokens: prev.evalTokens + iterationEvalTokens,
-              maxPromptTokens: Math.max(prev.maxPromptTokens, iterationPromptTokens)
-            }));
+            setStats((p) => ({ ...p, promptTokens: iterationPromptTokens, evalTokens: p.evalTokens + iterationEvalTokens, maxPromptTokens: Math.max(p.maxPromptTokens, iterationPromptTokens) }));
           }
         }
         if (abortRequested.current) break;
-        fullResponse += responseText;
         const toolCalls = pendingToolCalls;
-        if (!toolCalls || toolCalls.length === 0) {
-          if (responseText) {
-            chatMessages.push({ role: "assistant", content: responseText });
-          }
+        if (!toolCalls?.length) {
+          if (responseText) chatMessages.push({ role: "assistant", content: responseText });
           break;
         }
-        chatMessages.push({
-          role: "assistant",
-          content: responseText,
-          tool_calls: toolCalls
-        });
+        chatMessages.push({ role: "assistant", content: responseText || "Executing...", tool_calls: toolCalls });
         for (const toolCall of toolCalls) {
           if (abortRequested.current) break;
           toolsUsedTotal++;
-          const toolName = toolCall.function.name;
-          const args = toolCall.function.arguments || {};
-          if (planStepIndex < planSteps.length) {
-            updatePlanStep(planStepIndex, "running");
-          }
-          setStats((prev) => ({ ...prev, currentJob: `${toolName}()` }));
-          setCurrentContent((prev) => prev + `
-[Calling ${toolName}...]`);
+          const toolName = toolCall.function.name, args = toolCall.function.arguments || {};
+          if (planStepIndex < planSteps.length) updatePlanStep(planStepIndex, "running");
+          setStats((p) => ({ ...p, currentJob: `${toolName}()` }));
+          const previewId = addToolPreview(toolName, args);
           let toolResult;
           try {
             toolResult = await toolExecutor.execute(toolName, args);
-          } catch (error) {
-            toolResult = { tool: toolName, success: false, error: error.message };
+          } catch (e) {
+            toolResult = { tool: toolName, success: false, error: e.message };
           }
+          updateToolPreview(previewId, toolResult.result, toolResult.diff, !toolResult.success);
           if (toolResult.success) {
             if ((toolName === "write" || toolName === "edit" || toolName === "patch") && args.filePath) {
               const sizeMatch = toolResult.result?.match(/\((\d+)\s*bytes\)/);
-              const size = sizeMatch && sizeMatch[1] ? parseInt(sizeMatch[1]) : 0;
-              trackModifiedFile(args.filePath, size);
-              addInsight("success", `${toolName === "write" ? "Wrote" : toolName === "edit" ? "Edited" : "Patched"} ${args.filePath}`);
-            } else if (toolName === "bash") {
-              addInsight("info", `Bash completed`);
+              trackModifiedFile(args.filePath, sizeMatch?.[1] ? parseInt(sizeMatch[1]) : 0);
+              addInsight("success", `${toolName} \u2192 ${args.filePath}`);
             }
-          } else {
-            addInsight("error", `${toolName}: ${toolResult.error}`);
-          }
-          if (planStepIndex < planSteps.length) {
-            updatePlanStep(planStepIndex, toolResult.success ? "done" : "error");
-          }
+          } else addInsight("error", `${toolName}: ${toolResult.error}`);
+          if (planStepIndex < planSteps.length) updatePlanStep(planStepIndex, toolResult.success ? "done" : "error");
           planStepIndex++;
-          setStats((prev) => ({ ...prev, currentJob: null }));
-          setCurrentContent((prev) => prev.replace(`
-[Calling ${toolName}...]`, ""));
-          chatMessages.push({
-            role: "tool",
-            content: toolResult.success ? toolResult.result || "" : `Error: ${toolResult.error}`
-          });
+          setStats((p) => ({ ...p, currentJob: null }));
+          chatMessages.push({ role: "tool", content: toolResult.success ? toolResult.result || "Done" : `Error: ${toolResult.error}`, tool_call_id: toolCall.id || `call_${toolsUsedTotal}`, diff: toolResult.diff });
         }
       }
       if (abortRequested.current) {
-        addInsight("warning", "Process aborted by user");
-        setMessages((prev) => [...prev, { role: "system", content: "Process aborted." }]);
+        addInsight("warning", "Stopped");
+        chatMessages.push({ role: "system", content: "Stopped." });
       }
-      for (let i = planStepIndex; i < planSteps.length; i++) {
-        updatePlanStep(i, "done");
-      }
-      setIsStreaming(false);
-      setCurrentThinking("");
-      if (fullResponse) {
-        setMessages((prev) => [...prev, { role: "assistant", content: fullResponse }]);
-      }
-      const totalContext = Math.max(stats.maxPromptTokens, promptTokensTotal) + evalTokensTotal;
-      if (totalContext > contextWindow * 0.8) {
-        addInsight("warning", `High context: ${Math.round(totalContext / contextWindow * 100)}%`);
-      }
-      setStats((prev) => ({
-        ...prev,
-        isThinking: false,
-        toolsUsed: prev.toolsUsed + toolsUsedTotal,
-        // The last iterationPromptTokens (promptTokensTotal) represents the current context size
-        promptTokens: promptTokensTotal,
-        evalTokens: prev.evalTokens,
-        // already updated in the loop
-        maxPromptTokens: Math.max(prev.maxPromptTokens, promptTokensTotal)
-      }));
-      updateStep(stepId, toolsUsedTotal > 0 ? "done" : "done", `${toolsUsedTotal} tools used`);
-      if (toolsUsedTotal > 0) {
-        setMessages((prev) => [...prev, {
-          role: "system",
-          content: `Completed ${toolsUsedTotal} tool call(s).`
-        }]);
-      }
-    } catch (error) {
+      for (let i = planStepIndex; i < planSteps.length; i++) updatePlanStep(i, "done");
       setIsStreaming(false);
       setIsPlanning(false);
       setCurrentThinking("");
-      setMessages((prev) => [...prev, { role: "assistant", content: `Error: ${error.message}` }]);
-      setStats((prev) => ({ ...prev, isThinking: false }));
-      updateStep(stepId, "error", error.message);
-      addInsight("error", error.message);
+      const newHistoryEntries = chatMessages.slice(historyOriginalLength - 1);
+      setMessages((p) => [...p, ...newHistoryEntries]);
+      setStats((p) => ({ ...p, isThinking: false, toolsUsed: p.toolsUsed + toolsUsedTotal, promptTokens: promptTokensTotal, maxPromptTokens: Math.max(p.maxPromptTokens, promptTokensTotal) }));
+      updateStep(stepId, "done", `${toolsUsedTotal} tools`);
+    } catch (e) {
+      setIsStreaming(false);
+      setIsPlanning(false);
+      setCurrentThinking("");
+      setMessages((p) => [...p, userMsg, { role: "assistant", content: `\u2717 Error: ${e.message}` }]);
+      setStats((p) => ({ ...p, isThinking: false }));
+      updateStep(stepId, "error", e.message);
+      addInsight("error", e.message);
     }
   };
-  const processQueue = useCallback(() => {
-    return;
-  }, []);
   useEffect(() => {
     if (!stats.isThinking && queuedMessages.length > 0 && !isProcessingQueue) {
       const [next, ...rest] = queuedMessages;
       if (next) {
         setQueuedMessages(rest);
         setIsProcessingQueue(true);
-        setTimeout(() => {
-          handleSubmit(next);
-        }, 100);
+        setTimeout(() => handleSubmit(next), 100);
       }
-    } else if (!stats.isThinking && queuedMessages.length === 0) {
-      setIsProcessingQueue(false);
-    }
+    } else if (!stats.isThinking && queuedMessages.length === 0) setIsProcessingQueue(false);
   }, [stats.isThinking, queuedMessages, isProcessingQueue]);
   const handleCommand = (cmd) => {
     const [name, arg] = cmd.split(" ");
@@ -1307,11 +1390,8 @@ ${dirContext}`
       case "/agent":
         if (arg && AGENTS[arg]) {
           setAgentKey(arg);
-          setMessages((prev) => [...prev, { role: "system", content: `Switched to agent: ${arg}` }]);
-          addInsight("info", `Agent changed to ${arg}`);
-        } else {
-          setMessages((prev) => [...prev, { role: "system", content: `Available agents: ${Object.keys(AGENTS).join(", ")}` }]);
-        }
+          addInsight("success", `Agent: ${arg}`);
+        } else setMessages((p) => [...p, { role: "system", content: `Agents: ${Object.keys(AGENTS).join(", ")}` }]);
         break;
       case "/clear":
         setMessages([]);
@@ -1320,17 +1400,8 @@ ${dirContext}`
         setCommandHistory([]);
         setHistoryIndex(-1);
         setPlanSteps([]);
-        setStats({
-          currentJob: null,
-          isThinking: false,
-          toolsUsed: 0,
-          promptTokens: 0,
-          evalTokens: 0,
-          maxPromptTokens: 0,
-          modifiedFiles: [],
-          steps: [],
-          insights: []
-        });
+        setToolPreviews([]);
+        setStats({ currentJob: null, isThinking: false, toolsUsed: 0, promptTokens: 0, evalTokens: 0, maxPromptTokens: 0, modifiedFiles: [], steps: [], insights: [] });
         config.clearHistory();
         break;
       case "/new":
@@ -1340,353 +1411,365 @@ ${dirContext}`
         setCommandHistory([]);
         setHistoryIndex(-1);
         setPlanSteps([]);
-        setStats({
-          currentJob: null,
-          isThinking: false,
-          toolsUsed: 0,
-          promptTokens: 0,
-          evalTokens: 0,
-          maxPromptTokens: 0,
-          modifiedFiles: [],
-          steps: [],
-          insights: []
-        });
+        setToolPreviews([]);
+        setStats({ currentJob: null, isThinking: false, toolsUsed: 0, promptTokens: 0, evalTokens: 0, maxPromptTokens: 0, modifiedFiles: [], steps: [], insights: [] });
         config.clearHistory();
-        addInsight("info", "New session started");
+        addInsight("success", "New session");
         break;
       case "/exit":
       case "/quit":
         exit();
         break;
       case "/model":
-        if (arg === "list" || arg === "") {
+        if (arg === "list" || !arg) {
           ollama.listModels().then((models) => {
-            const modelNames = models.map((m) => m.name);
-            setAvailableModels(modelNames);
-            const currentIdx = modelNames.findIndex((n) => n === model);
-            setModelSelectorIndex(currentIdx >= 0 ? currentIdx : 0);
+            setAvailableModels(models.map((m) => m.name));
             setShowModelSelector(true);
+            setModelSelectorIndex(0);
+            setModelScrollOffset(0);
           });
-        } else if (arg) {
+        } else {
           setModel(arg);
-          setMessages((prev) => [...prev, { role: "system", content: `Switched to model: ${arg}` }]);
-          addInsight("info", `Model: ${arg}`);
+          addInsight("success", `Model: ${arg}`);
         }
         break;
       case "/host":
         if (arg) {
           config.host = arg;
-          setMessages((prev) => [...prev, { role: "system", content: `Switched to host: ${arg}` }]);
-          addInsight("info", `Host: ${arg}`);
+          addInsight("success", `Host: ${arg}`);
         }
         break;
       case "/compact":
         if (messages.length <= 2) {
-          setMessages((prev) => [...prev, { role: "system", content: "Not enough history to compact" }]);
+          setMessages((p) => [...p, { role: "system", content: "Not enough history" }]);
           break;
         }
-        setMessages((prev) => [...prev, { role: "system", content: "Compacting conversation..." }]);
+        setMessages((p) => [...p, { role: "system", content: "\u23F3 Compacting..." }]);
         ollama.compactMessages(model, messages).then((compacted) => {
-          const beforeCount = messages.filter((m) => m.role !== "system").length;
-          const compactedTyped = compacted;
-          const afterCount = compactedTyped.filter((m) => m.role !== "system").length;
-          setMessages(compactedTyped);
-          setStats((prev) => ({ ...prev, promptTokens: 0, maxPromptTokens: 0 }));
-          addInsight("info", `Compacted ${beforeCount} \u2192 ${afterCount} messages`);
-        }).catch((err) => {
-          setMessages((prev) => [...prev, { role: "system", content: `Compact failed: ${err.message}` }]);
-        });
+          const before = messages.filter((m) => m.role !== "system").length;
+          const after = compacted.filter((m) => m.role !== "system").length;
+          setMessages(compacted);
+          setStats((p) => ({ ...p, promptTokens: 0, maxPromptTokens: 0 }));
+          addInsight("success", `${before}\u2192${after} msgs`);
+        }).catch((e) => setMessages((p) => [...p, { role: "system", content: `\u2717 Failed: ${e.message}` }]));
+        break;
+      case "/help":
+        setMessages((p) => [...p, { role: "system", content: HELP_TEXT }]);
         break;
       default:
-        setMessages((prev) => [...prev, { role: "system", content: `Unknown command: ${name}` }]);
+        setMessages((p) => [...p, { role: "system", content: `Unknown: ${name}` }]);
     }
   };
   const totalTokens = stats.promptTokens + stats.evalTokens;
   const tokenPercent = Math.round(totalTokens / contextWindow * 100);
-  return /* @__PURE__ */ jsxs(Box, { flexDirection: "row", padding: 1, flexGrow: 1, children: [
-    /* @__PURE__ */ jsxs(Box, { flexDirection: "column", width: 35, marginRight: 1, flexShrink: 0, children: [
-      /* @__PURE__ */ jsxs(Box, { borderStyle: "round", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
-        /* @__PURE__ */ jsxs(Box, { flexDirection: "row", justifyContent: "center", children: [
-          /* @__PURE__ */ jsx(Box, { width: 6, height: 1, backgroundColor: "blue" }),
-          /* @__PURE__ */ jsx(Box, { width: 6, height: 1, backgroundColor: "white" }),
-          /* @__PURE__ */ jsx(Box, { width: 6, height: 1, backgroundColor: "cyan" })
-        ] }),
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, justifyContent: "center", children: /* @__PURE__ */ jsx(Text, { color: "cyan", bold: true, children: "TOONISE" }) })
-      ] }),
-      /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "blue", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "blue", children: /* @__PURE__ */ jsx(Text, { color: "white", bold: true, children: "Config" }) }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Agent: " }),
-          /* @__PURE__ */ jsx(Text, { color: agent.color, children: agent.name })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Model: " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", children: model })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Host: " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", children: config.host.replace("http://", "").replace("https://", "") })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Tools: " }),
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: TOOLS.length })
-        ] })
-      ] }),
-      /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "cyan", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "cyan", children: /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Context" }) }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Tokens: " }),
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: totalTokens }),
-          /* @__PURE__ */ jsxs(Text, { color: "gray", children: [
-            " / ",
-            (contextWindow / 1e3).toFixed(0),
-            "K"
-          ] })
-        ] }),
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsxs(Text, { color: tokenPercent > 80 ? "red" : tokenPercent > 50 ? "yellow" : "cyan", bold: true, children: [
-          tokenPercent,
-          "% used"
-        ] }) }),
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsx(Box, { width: 18, height: 1, borderStyle: "round", borderColor: "gray", children: /* @__PURE__ */ jsx(Box, { width: Math.max(1, Math.round(tokenPercent / 5)), height: 1, backgroundColor: tokenPercent > 80 ? "red" : tokenPercent > 50 ? "yellow" : "cyan" }) }) })
-      ] }),
-      /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "magenta", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "magenta", children: /* @__PURE__ */ jsx(Text, { color: "white", bold: true, children: "Insights" }) }),
-        stats.insights.length === 0 ? /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsx(Text, { color: "gray", italic: true, children: "No insights yet" }) }) : stats.insights.slice(-4).reverse().map((insight, i) => /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          insight.type === "success" && /* @__PURE__ */ jsx(Text, { color: "green", children: "\u25CF " }),
-          insight.type === "warning" && /* @__PURE__ */ jsx(Text, { color: "yellow", children: "\u25CF " }),
-          insight.type === "error" && /* @__PURE__ */ jsx(Text, { color: "red", children: "\u25CF " }),
-          insight.type === "info" && /* @__PURE__ */ jsx(Text, { color: "blue", children: "\u25CF " }),
-          /* @__PURE__ */ jsxs(Text, { color: "white", children: [
-            insight.message.slice(0, 30),
-            insight.message.length > 30 ? "..." : ""
-          ] })
-        ] }, i))
-      ] }),
-      /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "gray", flexDirection: "column", flexShrink: 0, children: [
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "gray", children: /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Stats" }) }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Tools: " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", children: stats.toolsUsed }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: " | Steps: " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", children: stats.steps.length })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "Files: " }),
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: stats.modifiedFiles.length }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: " | Queue: " }),
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: queuedMessages.length })
-        ] })
-      ] })
+  const displayedMessages = messages.slice(-visibleMessages);
+  const renderHeader = () => /* @__PURE__ */ jsx(Box, { flexDirection: "column", paddingX: 1, children: /* @__PURE__ */ jsxs(Box, { flexDirection: "row", alignItems: "center", justifyContent: "space-between", children: [
+    /* @__PURE__ */ jsxs(Box, { flexDirection: "row", alignItems: "center", gap: 1, children: [
+      /* @__PURE__ */ jsx(Text, { bold: true, color: THEME.accent, children: "\u25C6" }),
+      /* @__PURE__ */ jsx(Text, { bold: true, color: THEME.accentBright, children: "TOONISE" }),
+      /* @__PURE__ */ jsx(Text, { color: THEME.textDim, children: "v0.1" })
     ] }),
-    /* @__PURE__ */ jsxs(Box, { flexDirection: "column", flexGrow: 1, borderStyle: "single", borderColor: "blue", children: [
-      /* @__PURE__ */ jsxs(Box, { justifyContent: "space-between", marginBottom: 1, flexShrink: 0, children: [
-        /* @__PURE__ */ jsx(Text, { color: "cyan", bold: true, children: "Chat" }),
-        /* @__PURE__ */ jsxs(Text, { color: stats.isThinking ? "cyan" : "gray", children: [
-          stats.isThinking ? "Processing..." : isProcessingQueue ? "Queue..." : "Ready",
-          queuedMessages.length > 0 && !stats.isThinking ? ` (${queuedMessages.length} queued)` : ""
-        ] })
+    /* @__PURE__ */ jsxs(Box, { flexDirection: "row", alignItems: "center", gap: 2, children: [
+      /* @__PURE__ */ jsx(Text, { color: THEME.textMuted, children: agent.name }),
+      /* @__PURE__ */ jsx(Text, { color: THEME.textDim, children: "|" }),
+      /* @__PURE__ */ jsx(Text, { color: THEME.info, children: model }),
+      /* @__PURE__ */ jsx(Text, { color: THEME.textDim, children: "|" }),
+      /* @__PURE__ */ jsx(Box, { flexDirection: "row", alignItems: "center", children: stats.isThinking ? /* @__PURE__ */ jsxs(Fragment, { children: [
+        /* @__PURE__ */ jsx(Text, { color: THEME.warning, children: /* @__PURE__ */ jsx(Spinner, { type: "dots" }) }),
+        /* @__PURE__ */ jsx(Text, { color: THEME.warning, children: " thinking" })
+      ] }) : /* @__PURE__ */ jsx(Text, { color: THEME.success, children: "\u25CF ready" }) })
+    ] })
+  ] }) });
+  const renderStatusBar = () => /* @__PURE__ */ jsxs(Box, { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingX: 1, children: [
+    /* @__PURE__ */ jsxs(Box, { flexDirection: "row", alignItems: "center", gap: 1, children: [
+      /* @__PURE__ */ jsx(Text, { color: THEME.textDim, children: "Tokens:" }),
+      /* @__PURE__ */ jsx(Text, { color: tokenPercent > 80 ? THEME.error : tokenPercent > 50 ? THEME.warning : THEME.success, children: totalTokens.toLocaleString() }),
+      /* @__PURE__ */ jsx(Text, { color: THEME.textDim, children: "/" }),
+      /* @__PURE__ */ jsxs(Text, { color: THEME.textMuted, children: [
+        (contextWindow / 1e3).toFixed(0),
+        "K"
       ] }),
-      /* @__PURE__ */ jsxs(Box, { flexDirection: "column", marginBottom: 1, flexGrow: 1, overflow: "hidden", children: [
-        scrollOffset > 0 && /* @__PURE__ */ jsx(Box, { paddingX: 1, backgroundColor: "blue", marginBottom: 0.5, children: /* @__PURE__ */ jsxs(Text, { color: "white", bold: true, children: [
-          "\u25B2 ",
-          scrollOffset,
-          " messages below visible \u25B2"
-        ] }) }),
-        messages.slice(0, messages.length - scrollOffset).slice(-(terminalHeight - 10)).map((msg, index) => /* @__PURE__ */ jsx(Box, { marginBottom: 0.5, flexShrink: 0, children: /* @__PURE__ */ jsxs(Box, { flexDirection: "column", children: [
-          /* @__PURE__ */ jsxs(Box, { flexDirection: "row", children: [
-            /* @__PURE__ */ jsx(Text, { color: msg.role === "user" ? "blue" : msg.role === "system" ? "gray" : msg.role === "tool" ? "green" : "cyan", bold: true, children: msg.role === "user" ? "\u203A " : msg.role === "system" ? "\u2139 " : msg.role === "tool" ? "\u{1F527} " : "\u{1F916} " }),
-            /* @__PURE__ */ jsxs(Text, { color: msg.role === "system" ? "gray" : "white", children: [
-              (msg.content.split("\n")[0] || "").slice(0, 80),
-              (msg.content.split("\n")[0] || "").length > 80 ? "..." : ""
-            ] })
-          ] }),
-          msg.content.includes("\n") && /* @__PURE__ */ jsx(Box, { paddingLeft: 2, children: /* @__PURE__ */ jsx(MultiLineText, { text: msg.content, color: msg.role === "system" ? "gray" : "white" }) })
-        ] }) }, index)),
-        isStreaming && currentContent && /* @__PURE__ */ jsxs(Box, { marginBottom: 0.5, flexShrink: 0, children: [
-          /* @__PURE__ */ jsx(MultiLineText, { text: currentContent, color: "white" }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "\u258C" })
-        ] }),
-        isStreaming && currentThinking && /* @__PURE__ */ jsx(Box, { marginBottom: 0.5, flexShrink: 0, flexDirection: "column", paddingLeft: 2, children: /* @__PURE__ */ jsxs(Box, { flexDirection: "row", alignItems: "flex-start", children: [
-          /* @__PURE__ */ jsx(Text, { color: "blue", bold: true, children: "? " }),
-          /* @__PURE__ */ jsx(Text, { color: "blue", italic: true, children: currentThinking })
-        ] }) })
+      /* @__PURE__ */ jsxs(Text, { color: THEME.textDim, children: [
+        "[",
+        tokenPercent,
+        "%]"
       ] }),
-      /* @__PURE__ */ jsx(Box, { flexShrink: 0, children: /* @__PURE__ */ jsxs(Box, { children: [
-        /* @__PURE__ */ jsx(Text, { color: "cyan", bold: true, children: "\u276F " }),
-        /* @__PURE__ */ jsx(
-          TextInput,
-          {
-            value: input,
-            onChange: (val) => {
-              setInput(val);
-              setShowCommandList(val === "/");
-            },
-            onSubmit: (val) => {
-              setShowCommandList(false);
-              setShowFileSuggestions(false);
-              handleSubmit(val);
-            },
-            placeholder: "Ask the agent... (@ for files)"
-          }
-        )
-      ] }) }),
-      showCommandList && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", borderStyle: "single", borderColor: "cyan", marginTop: 1, children: [
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "cyan", children: /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Commands" }) }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/agent" }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: " [name] - Switch agent " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", children: Object.keys(AGENTS).join(", ") })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/abort" }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Stop current AI process" })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/clear" }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Clear chat history" })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/compact" }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Summarize & save tokens" })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/new" }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Start new session" })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/model" }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: " [name] - Switch model (" }),
-          /* @__PURE__ */ jsx(Text, { color: "white", children: "/model list" }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: " to show)" })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/host" }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: " [url] - Change Ollama host" })
-        ] }),
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "blue", children: "/exit" }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: " - Exit application" })
-        ] })
-      ] }),
-      showFileSuggestions && fileSuggestions.length > 0 && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", borderStyle: "single", borderColor: "cyan", marginTop: 1, children: [
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "cyan", children: /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Files (\u2191\u2193 Enter)" }) }),
-        fileSuggestions.slice(0, 8).map((file, i) => /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: i === selectedFileIndex ? /* @__PURE__ */ jsxs(Fragment, { children: [
-          /* @__PURE__ */ jsx(Text, { color: "cyan", bold: true, children: "\u276F " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", bold: true, children: file })
-        ] }) : /* @__PURE__ */ jsxs(Fragment, { children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "  " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", children: file })
-        ] }) }, i))
-      ] })
+      /* @__PURE__ */ jsx(Text, { color: THEME.textDim, children: "|" }),
+      /* @__PURE__ */ jsx(Text, { color: THEME.textDim, children: "Tools:" }),
+      /* @__PURE__ */ jsx(Text, { color: THEME.info, children: stats.toolsUsed }),
+      /* @__PURE__ */ jsx(Text, { color: THEME.textDim, children: "|" }),
+      /* @__PURE__ */ jsx(Text, { color: THEME.textDim, children: "Files:" }),
+      /* @__PURE__ */ jsx(Text, { color: THEME.highlight, children: stats.modifiedFiles.length })
     ] }),
-    /* @__PURE__ */ jsxs(Box, { flexDirection: "column", width: 35, marginLeft: 1, flexShrink: 0, children: [
-      /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "blue", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "blue", children: /* @__PURE__ */ jsx(Text, { color: "white", bold: true, children: "Plan" }) }),
-        isPlanning ? /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Spinner, { type: "dots" }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: " Generating..." })
-        ] }) : planSteps.length === 0 ? /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsx(Text, { color: "gray", italic: true, children: "No active plan" }) }) : planSteps.map((step, i) => /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          step.status === "pending" && /* @__PURE__ */ jsx(Text, { color: "gray", children: "\u25CB " }),
-          step.status === "running" && /* @__PURE__ */ jsx(Spinner, { type: "dots" }),
-          step.status === "done" && /* @__PURE__ */ jsx(Text, { color: "cyan", children: "\u2713 " }),
-          step.status === "error" && /* @__PURE__ */ jsx(Text, { color: "red", children: "\u2717 " }),
-          /* @__PURE__ */ jsx(Text, { color: step.status === "done" ? "gray" : "white", children: step.description })
-        ] }, step.id)),
-        stats.currentJob && /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Spinner, { type: "dots" }),
-          /* @__PURE__ */ jsxs(Text, { color: "cyan", children: [
-            " ",
-            stats.currentJob
-          ] })
-        ] })
+    /* @__PURE__ */ jsxs(Box, { flexDirection: "row", alignItems: "center", gap: 1, children: [
+      stats.isThinking && stats.currentJob && /* @__PURE__ */ jsxs(Text, { color: THEME.warning, children: [
+        "\u25C9 ",
+        stats.currentJob
       ] }),
-      /* @__PURE__ */ jsxs(Box, { borderStyle: "single", borderColor: "blue", flexDirection: "column", marginBottom: 1, flexShrink: 0, children: [
-        /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, backgroundColor: "blue", children: /* @__PURE__ */ jsxs(Text, { color: "white", bold: true, children: [
-          "Files (",
-          stats.modifiedFiles.length,
-          ")"
-        ] }) }),
-        stats.modifiedFiles.length === 0 ? /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: /* @__PURE__ */ jsx(Text, { color: "gray", italic: true, children: "No files modified" }) }) : stats.modifiedFiles.slice(-4).reverse().map((file, i) => /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Text, { color: "cyan", children: "+ " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", children: file.path.split("/").pop() }),
-          /* @__PURE__ */ jsxs(Text, { color: "gray", children: [
-            " (",
-            formatBytes(file.size),
-            ")"
-          ] })
-        ] }, i))
-      ] }),
-      showModelSelector && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", borderStyle: "single", borderColor: "cyan", children: [
-        /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, backgroundColor: "cyan", children: [
-          /* @__PURE__ */ jsx(Text, { color: "black", bold: true, children: "Select Model (\u2191\u2193 Enter) " }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "| Esc Cancel" })
-        ] }),
-        availableModels.length === 0 ? /* @__PURE__ */ jsxs(Box, { paddingX: 1, paddingY: 0, children: [
-          /* @__PURE__ */ jsx(Spinner, { type: "dots" }),
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: " Loading..." })
-        ] }) : availableModels.slice(0, 10).map((name, i) => /* @__PURE__ */ jsx(Box, { paddingX: 1, paddingY: 0, children: i === modelSelectorIndex ? /* @__PURE__ */ jsxs(Fragment, { children: [
-          /* @__PURE__ */ jsx(Text, { color: "cyan", bold: true, children: "\u276F " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", bold: true, children: name })
-        ] }) : /* @__PURE__ */ jsxs(Fragment, { children: [
-          /* @__PURE__ */ jsx(Text, { color: "gray", children: "  " }),
-          /* @__PURE__ */ jsx(Text, { color: "white", children: name })
-        ] }) }, i))
+      queuedMessages.length > 0 && !stats.isThinking && /* @__PURE__ */ jsxs(Text, { color: THEME.info, children: [
+        "\u23F3 ",
+        queuedMessages.length,
+        " queued"
       ] })
     ] })
   ] });
-};
-function formatBytes(bytes) {
-  if (bytes === 0) return "0 B";
-  const k = 1024;
-  const sizes = ["B", "KB", "MB", "GB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
-}
-function formatText(text, maxLines = 6, maxLineLength = 100) {
-  if (!text) return "";
-  const lines = text.split("\n");
-  const collapsedLines = [];
-  let lastWasBlank = false;
-  for (const line of lines) {
-    const isBlank = line.trim() === "";
-    if (isBlank) {
-      if (!lastWasBlank) {
-        collapsedLines.push("");
+  const renderMessage = (msg, idx) => {
+    const isUser = msg.role === "user";
+    const isSystem = msg.role === "system";
+    const isTool = msg.role === "tool";
+    const maxWidth = chatWidth - 4;
+    const content = truncate(msg.content, maxWidth * 3);
+    if (isTool) {
+      return /* @__PURE__ */ jsx(Box, { flexDirection: "column", marginBottom: 1, children: /* @__PURE__ */ jsx(Box, { paddingLeft: 1, children: /* @__PURE__ */ jsxs(Text, { color: THEME.success, dimColor: true, children: [
+        "  \u2713 ",
+        truncate(content.replace(/\n/g, " "), maxWidth - 4)
+      ] }) }) }, idx);
+    }
+    if (isSystem) {
+      return /* @__PURE__ */ jsx(Box, { flexDirection: "column", marginBottom: 1, children: /* @__PURE__ */ jsx(Box, { paddingLeft: 1, children: /* @__PURE__ */ jsxs(Text, { color: THEME.textDim, dimColor: true, children: [
+        "\u25C6 ",
+        content
+      ] }) }) }, idx);
+    }
+    return /* @__PURE__ */ jsx(Box, { flexDirection: "column", marginBottom: 1, children: /* @__PURE__ */ jsx(Box, { flexDirection: "row", justifyContent: isUser ? "flex-end" : "flex-start", children: /* @__PURE__ */ jsx(
+      Box,
+      {
+        paddingLeft: isUser ? 0 : 1,
+        paddingRight: isUser ? 1 : 0,
+        children: isUser ? /* @__PURE__ */ jsxs(Box, { flexDirection: "column", alignItems: "flex-end", children: [
+          /* @__PURE__ */ jsx(Text, { color: THEME.accentDim, children: "\u250C\u2500" }),
+          /* @__PURE__ */ jsx(Text, { color: THEME.text, children: content })
+        ] }) : /* @__PURE__ */ jsxs(Box, { flexDirection: "column", children: [
+          /* @__PURE__ */ jsx(Text, { color: THEME.textDim, children: "\u2514\u2500" }),
+          /* @__PURE__ */ jsx(Text, { color: THEME.text, children: content })
+        ] })
       }
-      lastWasBlank = true;
-    } else {
-      collapsedLines.push(line);
-      lastWasBlank = false;
+    ) }) }, idx);
+  };
+  const renderSidebar = () => {
+    if (!sidebarVisible) return null;
+    return /* @__PURE__ */ jsxs(
+      Box,
+      {
+        width: SIDEBAR_WIDTH,
+        flexDirection: "column",
+        paddingX: 1,
+        borderStyle: "single",
+        borderLeft: true,
+        borderColor: THEME.border,
+        children: [
+          /* @__PURE__ */ jsxs(Box, { flexDirection: "column", marginBottom: 1, children: [
+            /* @__PURE__ */ jsx(Text, { bold: true, color: THEME.accent, children: "\u2574CONTEXT\u2574" }),
+            /* @__PURE__ */ jsx(Box, { flexDirection: "row", children: /* @__PURE__ */ jsx(Text, { color: THEME.textDim, children: progressBar(tokenPercent, 20) }) }),
+            /* @__PURE__ */ jsxs(Text, { color: THEME.textMuted, children: [
+              totalTokens.toLocaleString(),
+              " / ",
+              (contextWindow / 1e3).toFixed(0),
+              "K"
+            ] })
+          ] }),
+          showModelSelector ? /* @__PURE__ */ jsxs(Box, { flexDirection: "column", marginBottom: 1, children: [
+            /* @__PURE__ */ jsx(Text, { bold: true, color: THEME.accent, children: "\u2574MODELS\u2574" }),
+            availableModels.slice(modelScrollOffset, modelScrollOffset + 8).map((name, i) => {
+              const actualIndex = modelScrollOffset + i;
+              const isSelected = actualIndex === modelSelectorIndex;
+              return /* @__PURE__ */ jsxs(Text, { color: isSelected ? THEME.accent : THEME.textMuted, children: [
+                isSelected ? "\u25B8" : " ",
+                " ",
+                truncate(name, SIDEBAR_WIDTH - 4)
+              ] }, actualIndex);
+            }),
+            availableModels.length > 8 && /* @__PURE__ */ jsxs(Text, { color: THEME.textDim, children: [
+              modelScrollOffset > 0 ? "\u2191 " : "",
+              modelScrollOffset + 8 < availableModels.length ? "\u2193" : ""
+            ] })
+          ] }) : /* @__PURE__ */ jsxs(Fragment, { children: [
+            planSteps.length > 0 && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", marginBottom: 1, children: [
+              /* @__PURE__ */ jsx(Text, { bold: true, color: THEME.accent, children: "\u2574PLAN\u2574" }),
+              planSteps.slice(0, 5).map((step, i) => /* @__PURE__ */ jsxs(Text, { color: getStatusColor(step.status), children: [
+                getStatusIcon(step.status),
+                " ",
+                truncate(step.description, SIDEBAR_WIDTH - 4)
+              ] }, step.id))
+            ] }),
+            toolPreviews.length > 0 && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", marginBottom: 1, children: [
+              /* @__PURE__ */ jsx(Text, { bold: true, color: THEME.info, children: "\u2574TOOLS\u2574" }),
+              toolPreviews.map((preview) => /* @__PURE__ */ jsxs(Text, { color: getStatusColor(preview.status), children: [
+                getStatusIcon(preview.status),
+                " ",
+                preview.tool
+              ] }, preview.id))
+            ] }),
+            stats.insights.length > 0 && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", marginBottom: 1, children: [
+              /* @__PURE__ */ jsx(Text, { bold: true, color: THEME.highlight, children: "\u2574INSIGHTS\u2574" }),
+              stats.insights.slice(-3).map((insight, i) => /* @__PURE__ */ jsxs(Text, { color: insight.type === "success" ? THEME.success : insight.type === "warning" ? THEME.warning : insight.type === "error" ? THEME.error : THEME.info, children: [
+                getStatusIcon(insight.type),
+                " ",
+                truncate(insight.message, SIDEBAR_WIDTH - 4)
+              ] }, i))
+            ] }),
+            stats.modifiedFiles.length > 0 && /* @__PURE__ */ jsxs(Box, { flexDirection: "column", children: [
+              /* @__PURE__ */ jsx(Text, { bold: true, color: THEME.success, children: "\u2574FILES\u2574" }),
+              stats.modifiedFiles.slice(-4).map((file, i) => /* @__PURE__ */ jsxs(Text, { color: THEME.textMuted, children: [
+                "\u25E6 ",
+                truncate(file.path, SIDEBAR_WIDTH - 6)
+              ] }, i))
+            ] })
+          ] })
+        ]
+      }
+    );
+  };
+  const renderCommandList = () => /* @__PURE__ */ jsxs(
+    Box,
+    {
+      flexDirection: "column",
+      borderStyle: "round",
+      borderColor: THEME.accent,
+      paddingX: 1,
+      marginTop: 1,
+      children: [
+        /* @__PURE__ */ jsx(Text, { bold: true, color: THEME.accent, children: "Commands" }),
+        COMMANDS.slice(0, 8).map((cmd, i) => /* @__PURE__ */ jsxs(Text, { color: i === selectedCommandIndex ? THEME.accent : THEME.textMuted, children: [
+          i === selectedCommandIndex ? "\u25B8" : " ",
+          " ",
+          cmd.name,
+          /* @__PURE__ */ jsxs(Text, { color: THEME.textDim, children: [
+            " - ",
+            cmd.desc
+          ] })
+        ] }, i))
+      ]
     }
-  }
-  const truncatedLines = collapsedLines.map((line) => {
-    if (line.length > maxLineLength) {
-      return line.slice(0, maxLineLength - 3) + "...";
+  );
+  const renderFileSuggestions = () => /* @__PURE__ */ jsxs(
+    Box,
+    {
+      flexDirection: "column",
+      borderStyle: "round",
+      borderColor: THEME.info,
+      paddingX: 1,
+      marginTop: 1,
+      children: [
+        /* @__PURE__ */ jsx(Text, { bold: true, color: THEME.info, children: "Files" }),
+        fileSuggestions.slice(0, 5).map((file, i) => /* @__PURE__ */ jsxs(Text, { color: i === selectedFileIndex ? THEME.accent : THEME.textMuted, children: [
+          i === selectedFileIndex ? "\u25B8" : " ",
+          " ",
+          truncate(file, chatWidth - 6)
+        ] }, i))
+      ]
     }
-    return line;
-  });
-  if (truncatedLines.length > maxLines) {
-    const startLines = Math.floor(maxLines * 0.5);
-    const endLines = maxLines - startLines;
-    const omitted = truncatedLines.length - maxLines;
-    return [
-      ...truncatedLines.slice(0, startLines),
-      `^ ${omitted} more lines ^`,
-      ...truncatedLines.slice(-endLines)
-    ].join("\n");
-  }
-  return truncatedLines.join("\n");
-}
-function MultiLineText({ text, color = "white" }) {
-  const formatted = formatText(text, 6, 100);
-  const lines = formatted.split("\n");
-  return /* @__PURE__ */ jsx(Fragment, { children: lines.map((line, i) => /* @__PURE__ */ jsx(Box, { children: /* @__PURE__ */ jsx(Text, { color, children: line }) }, i)) });
-}
+  );
+  return /* @__PURE__ */ jsxs(
+    Box,
+    {
+      flexDirection: "column",
+      height: terminalHeight,
+      backgroundColor: THEME.bg,
+      children: [
+        /* @__PURE__ */ jsx(
+          Box,
+          {
+            borderBottom: true,
+            borderStyle: "single",
+            borderColor: THEME.border,
+            children: renderHeader()
+          }
+        ),
+        /* @__PURE__ */ jsxs(
+          Box,
+          {
+            borderStyle: "single",
+            borderColor: THEME.border,
+            flexGrow: 1,
+            children: [
+              /* @__PURE__ */ jsxs(Box, { flexDirection: "column", width: chatWidth, paddingX: 1, children: [
+                /* @__PURE__ */ jsxs(Box, { flexDirection: "column", flexGrow: 1, justifyContent: "flex-end", children: [
+                  displayedMessages.map((msg, i) => renderMessage(msg, i)),
+                  isStreaming && currentContent && /* @__PURE__ */ jsx(Box, { flexDirection: "column", marginBottom: 1, children: /* @__PURE__ */ jsxs(Text, { color: THEME.accent, children: [
+                    "\u2514\u2500 ",
+                    truncate(currentContent.slice(-200), chatWidth - 4)
+                  ] }) })
+                ] }),
+                /* @__PURE__ */ jsxs(Box, { flexDirection: "column", marginTop: 1, children: [
+                  pendingConfirmation && /* @__PURE__ */ jsxs(
+                    Box,
+                    {
+                      flexDirection: "column",
+                      borderStyle: "round",
+                      borderColor: THEME.warning,
+                      paddingX: 1,
+                      marginBottom: 1,
+                      children: [
+                        /* @__PURE__ */ jsx(Text, { bold: true, color: THEME.warning, children: "\u26A0 PRIVILEGED OPERATION" }),
+                        /* @__PURE__ */ jsxs(Text, { color: THEME.text, children: [
+                          "Tool: ",
+                          pendingConfirmation.tool
+                        ] }),
+                        /* @__PURE__ */ jsx(Text, { color: THEME.textMuted, children: JSON.stringify(pendingConfirmation.args, null, 2) }),
+                        /* @__PURE__ */ jsx(Box, { marginTop: 1, children: /* @__PURE__ */ jsx(Text, { color: THEME.accent, children: "Confirm? [Y/n]" }) })
+                      ]
+                    }
+                  ),
+                  /* @__PURE__ */ jsxs(
+                    Box,
+                    {
+                      flexDirection: "row",
+                      alignItems: "center",
+                      borderStyle: "round",
+                      borderColor: stats.isThinking ? THEME.warning : THEME.border,
+                      children: [
+                        /* @__PURE__ */ jsxs(Text, { color: THEME.accent, children: [
+                          stats.isThinking ? "\u25C9" : ">",
+                          " "
+                        ] }),
+                        /* @__PURE__ */ jsx(
+                          TextInput,
+                          {
+                            value: input,
+                            onChange: (val) => {
+                              setInput(val);
+                              if (val === "/") {
+                                setShowCommandList(true);
+                                setSelectedCommandIndex(0);
+                              } else setShowCommandList(false);
+                            },
+                            onSubmit: (val) => {
+                              setShowCommandList(false);
+                              setShowFileSuggestions(false);
+                              handleSubmit(val);
+                            },
+                            placeholder: ""
+                          }
+                        )
+                      ]
+                    }
+                  ),
+                  showCommandList && renderCommandList(),
+                  showFileSuggestions && fileSuggestions.length > 0 && renderFileSuggestions()
+                ] })
+              ] }),
+              renderSidebar()
+            ]
+          }
+        ),
+        /* @__PURE__ */ jsx(
+          Box,
+          {
+            borderTop: true,
+            borderStyle: "single",
+            borderColor: THEME.border,
+            children: renderStatusBar()
+          }
+        )
+      ]
+    }
+  );
+};
 
 // src/index.ts
 var program = new Command();
-program.name("toonise").description("A high-performance CLI developer assistant").version("0.1.0");
-program.command("tui").description("Launch the interactive Terminal User Interface").action(() => {
+program.name("toonise").description("A high-performance CLI developer assistant").version("0.1.0").action(() => {
   render(React2.createElement(App));
 });
 program.parse(process.argv);

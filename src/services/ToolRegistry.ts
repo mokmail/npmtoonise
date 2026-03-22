@@ -169,17 +169,63 @@ export const TOOLS: ToolDefinition[] = [
 
 export class ToolExecutor {
   private cwd: string;
+  private confirmCallback?: (tool: string, args: Record<string, any>) => Promise<boolean>;
 
-  constructor(cwd: string = process.cwd()) {
+  constructor(cwd: string = process.cwd(), confirmCallback?: (tool: string, args: Record<string, any>) => Promise<boolean>) {
     this.cwd = cwd;
+    if (confirmCallback) {
+      this.confirmCallback = confirmCallback;
+    }
   }
 
   setCwd(cwd: string) {
     this.cwd = cwd;
   }
 
+  setConfirmCallback(callback?: (tool: string, args: Record<string, any>) => Promise<boolean>) {
+    if (callback) {
+      this.confirmCallback = callback;
+    }
+  }
+
+  private requiresConfirmation(toolName: string, args: Record<string, any>): boolean {
+    if (toolName !== 'bash') return false;
+    
+    const command = (args.command || '').toLowerCase();
+    const privilegedPatterns = [
+      /^\s*sudo\s+/,
+      /^\s*su\s+/,
+      /\bsudo\s+/,
+      /\bsu\s+-c/,
+      /pkexec/,
+      /doas/,
+      /runas/,
+      /netsh\s+advfirewall/,
+      /reg\s+(add|delete|import)/i,
+      /sc\s+(create|config|delete)/i,
+      /wevtutil.*clear-log/i,
+      /bcdedit/i,
+      /diskpart/i,
+      /fsutil/i,
+      /dism/i,
+      /sfc\s+\/scannow/i,
+    ];
+    
+    return privilegedPatterns.some(pattern => pattern.test(command));
+  }
+
   async execute(toolName: string, args: Record<string, any>): Promise<ToolResult> {
     try {
+      // Check if confirmation is needed
+      if (this.requiresConfirmation(toolName, args)) {
+        if (this.confirmCallback) {
+          const confirmed = await this.confirmCallback(toolName, args);
+          if (!confirmed) {
+            return { tool: toolName, success: false, error: 'Operation cancelled by user' };
+          }
+        }
+      }
+
       switch (toolName) {
         case 'read':
           return await this.read(args.filePath, args.offset, args.limit);
@@ -218,10 +264,11 @@ export class ToolExecutor {
 
   private async read(filePath: string, offset?: number, limit?: number): Promise<ToolResult> {
     try {
-      const ext = path.extname(filePath).toLowerCase();
+      const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(this.cwd, filePath);
+      const ext = path.extname(absolutePath).toLowerCase();
 
       if (ext === '.pdf') {
-        const dataBuffer = readFileSync(filePath);
+        const dataBuffer = readFileSync(absolutePath);
         const parser = new PDFParse({ data: new Uint8Array(dataBuffer) });
         const data = await parser.getText();
         await parser.destroy();
@@ -229,13 +276,13 @@ export class ToolExecutor {
       }
 
       if (ext === '.docx') {
-        const result = await mammoth.extractRawText({ path: filePath });
+        const result = await mammoth.extractRawText({ path: absolutePath });
         return { tool: 'read', success: true, result: result.value };
       }
 
       if (ext === '.xlsx') {
         const workbook = new ExcelJS.Workbook();
-        await workbook.xlsx.readFile(filePath);
+        await workbook.xlsx.readFile(absolutePath);
         let content = '';
         workbook.eachSheet((sheet, id) => {
           content += `Sheet ${sheet.name}:\n`;
@@ -248,7 +295,7 @@ export class ToolExecutor {
         return { tool: 'read', success: true, result: content };
       }
 
-      let content = await fs.readFile(filePath, 'utf8');
+      let content = await fs.readFile(absolutePath, 'utf8');
       const lines = content.split('\n');
       
       if (offset !== undefined || limit !== undefined) {
